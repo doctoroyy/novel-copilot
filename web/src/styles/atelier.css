@@ -1,0 +1,362 @@
+/* ==========================================================================
+   Novel Copilot — Atelier v3 Design System (宣纸·墨印 / 墨夜·金石)
+   Chief Editor Command Center & 5-Stage Autonomous Production Pipeline
+   ========================================================================== */
+
+:root {
+  --at-bg-app: #F3EFE8;
+  --at-bg-glow: radial-gradient(900px 520px at 14% -8%, rgba(201, 169, 122, 0.14), transparent 62%),
+                radial-gradient(760px 460px at 92% 6%, rgba(194, 59, 43, 0.06), transparent 60%);
+  --at-surface: rgba(255, 253, 249, 0.88);
+  --at-card: #FFFDF9;
+  --at-card-subtle: #F7F4ED;
+  --at-rail: #171513;
+  --at-rail-hover: #262320;
+  --at-rail-active: #2E2A26;
+  --at-ink-1: #171513;
+  --at-ink-2: #57524A;
+  --at-ink-3: #8D867B;
+  --at-border: rgba(23, 21, 19, 0.085);
+  --at-border-strong: rgba(23, 21, 19, 0.16);
+  --at-vermilion: #C23B2B;
+  --at-vermilion-soft: rgba(194, 59, 43, 0.09);
+  --at-jade: #1E6E56;
+  --at-jade-soft: rgba(30, 110, 86, 0.10);
+  --at-cobalt: #2B59E3;
+  --at-cobalt-soft: rgba(43, 89, 227, 0.09);
+  --at-amber: #B06A14;
+  --at-amber-soft: rgba(176, 106, 20, 0.10);
+  --at-shadow-xs: 0 1px 2px rgba(23, 21, 19, 0.04);
+  --at-shadow-sm: 0 2px 8px rgba(23, 21, 19, 0.04), 0 1px 2px rgba(23, 21, 19, 0.03);
+  --at-shadow-md: 0 12px 32px rgba(23, 21, 19, 0.08), 0 2px 6px rgba(23, 21, 19, 0.04);
+  --at-shadow-sheet: -20px 0 60px rgba(23, 21, 19, 0.16);
+  --at-font-serif: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "STSong", Georgia, serif;
+  --at-font-mono: "JetBrains Mono", "SF Mono", Menlo, monospace;
+}
+
+.dark {
+  --at-bg-app: #11100F;
+  --at-bg-glow: radial-gradient(900px 520px at 14% -8%, rgba(212, 163, 89, 0.08), transparent 62%),
+                radial-gradient(760px 460px at 92% 6%, rgba(194, 59, 43, 0.09), transparent 60%);
+  --at-surface: rgba(24, 23, 21, 0.86);
+  --at-card: #1B1917;
+  --at-card-subtle: #151412;
+  --at-rail: #0B0B0A;
+  --at-rail-hover: #1B1917;
+  --at-rail-active: #25221F;
+  --at-ink-1: #F2EFE9;
+  --at-ink-2: #ABA499;
+  --at-ink-3: #756E64;
+  --at-border: rgba(242, 239, 233, 0.08);
+  --at-border-strong: rgba(242, 239, 233, 0.16);
+  --at-vermilion: #E05847;
+  --at-vermilion-soft: rgba(224, 88, 71, 0.15);
+  --at-jade: #35A683;
+  --at-jade-soft: rgba(53, 166, 131, 0.15);
+  --at-cobalt: #6288FF;
+  --at-cobalt-soft: rgba(98, 136, 255, 0.15);
+  --at-amber: #E09B3E;
+  --at-amber-soft: rgba(224, 155, 62, 0.15);
+  --at-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --at-shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.25);
+  --at-shadow-md: 0 16px 40px rgba(0, 0, 0, 0.42);
+  --at-shadow-sheet: -24px 0 64px rgba(0, 0, 0, 0.55);
+}
+
+.atelier-shell {
+  display: grid;
+  grid-template-columns: 68px 1fr;
+  height: 100dvh;
+  background-color: var(--at-bg-app);
+  background-image: var(--at-bg-glow);
+  color: var(--at-ink-1);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+}
+
+.atelier-rail {
+  background: var(--at-rail);
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 16px 0 14px;
+  gap: 6px;
+  z-index: 30;
+}
+
+.atelier-seal {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  background: linear-gradient(145deg, #CE4635, #A42B1D);
+  color: #FFFDF9;
+  font-family: var(--at-font-serif);
+  font-size: 18px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  margin-bottom: 14px;
+  box-shadow: 0 6px 20px rgba(194, 59, 43, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  cursor: pointer;
+}
+
+.atelier-rail-btn {
+  width: 48px;
+  height: 46px;
+  border-radius: 11px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #8C857B;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  position: relative;
+  transition: all 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.atelier-rail-btn span.lbl {
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+.atelier-rail-btn:hover {
+  background: var(--at-rail-hover);
+  color: #EAE6DF;
+}
+.atelier-rail-btn.active {
+  background: var(--at-rail-active);
+  border-color: rgba(255, 255, 255, 0.09);
+  color: #FFFDF9;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+}
+.atelier-rail-btn.active::before {
+  content: "";
+  position: absolute;
+  left: -10px;
+  width: 3px;
+  height: 18px;
+  border-radius: 0 3px 3px 0;
+  background: var(--at-vermilion);
+}
+.atelier-rail-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 99px;
+  background: var(--at-vermilion);
+  color: #FFF;
+  font-family: var(--at-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 0 0 2px var(--at-rail);
+}
+
+.atelier-masthead {
+  background: var(--at-surface);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-bottom: 1px solid var(--at-border);
+  padding: 11px 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-shrink: 0;
+}
+
+.atelier-serif {
+  font-family: var(--at-font-serif);
+}
+.atelier-mono {
+  font-family: var(--at-font-mono);
+}
+
+.atelier-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--at-jade);
+  box-shadow: 0 0 0 3px rgba(30, 110, 86, 0.2);
+  animation: atelierBreathe 2.2s ease-in-out infinite;
+}
+@keyframes atelierBreathe {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(0.8); opacity: 0.55; }
+}
+
+.atelier-command-pill {
+  flex: 1;
+  max-width: 620px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  background: var(--at-card);
+  border: 1px solid var(--at-border-strong);
+  border-radius: 12px;
+  padding: 5px 6px 5px 13px;
+  box-shadow: var(--at-shadow-xs);
+  transition: all 0.18s ease;
+}
+.atelier-command-pill:focus-within {
+  border-color: var(--at-ink-1);
+  box-shadow: 0 0 0 3px rgba(23, 21, 19, 0.06), var(--at-shadow-sm);
+}
+.atelier-command-pill input {
+  flex: 1;
+  border: none;
+  background: transparent;
+  outline: none;
+  font-size: 12.5px;
+  color: var(--at-ink-1);
+}
+.atelier-command-pill input::placeholder {
+  color: var(--at-ink-3);
+}
+
+.atelier-decision-card {
+  background: var(--at-card);
+  border: 1px solid var(--at-border);
+  border-radius: 12px;
+  padding: 15px 17px;
+  box-shadow: var(--at-shadow-sm);
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.atelier-decision-card::before {
+  content: "";
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 2.5px;
+  background: linear-gradient(90deg, var(--at-vermilion), rgba(194, 59, 43, 0.12));
+}
+.atelier-decision-card.jade::before {
+  background: linear-gradient(90deg, var(--at-jade), rgba(30, 110, 86, 0.12));
+}
+.atelier-decision-card.amber::before {
+  background: linear-gradient(90deg, var(--at-amber), rgba(176, 106, 20, 0.12));
+}
+
+.atelier-pipeline-wrap {
+  background: var(--at-surface);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--at-border);
+  border-radius: 16px;
+  box-shadow: var(--at-shadow-sm);
+  display: grid;
+  grid-template-columns: repeat(5, minmax(215px, 1fr));
+  overflow-x: auto;
+  flex: 1;
+  min-height: 360px;
+}
+
+.atelier-stage-col {
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--at-border);
+  min-height: 360px;
+}
+.atelier-stage-col:last-child {
+  border-right: none;
+}
+
+.atelier-stage-head {
+  padding: 13px 14px 11px;
+  border-bottom: 1px solid var(--at-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: rgba(23, 21, 19, 0.015);
+}
+
+.atelier-ch-card {
+  background: var(--at-card);
+  border: 1px solid var(--at-border);
+  border-radius: 11px;
+  padding: 12px 13px;
+  box-shadow: var(--at-shadow-xs);
+  cursor: pointer;
+  transition: all 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.atelier-ch-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--at-border-strong);
+  box-shadow: var(--at-shadow-md);
+}
+.atelier-ch-card.running {
+  border-color: rgba(43, 89, 227, 0.38);
+  box-shadow: 0 0 0 1px rgba(43, 89, 227, 0.1), var(--at-shadow-sm);
+}
+.atelier-ch-card.review-ready {
+  border-color: rgba(30, 110, 86, 0.32);
+}
+
+.atelier-shimmer-bar {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--at-card-subtle);
+  overflow: hidden;
+}
+.atelier-shimmer-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--at-cobalt), #6A8FFF, var(--at-cobalt));
+  background-size: 200% 100%;
+  animation: atelierShimmer 2s linear infinite;
+}
+@keyframes atelierShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.atelier-console {
+  background: var(--at-rail);
+  color: #D9D4CB;
+  padding: 8px 22px;
+  font-family: var(--at-font-mono);
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  flex-shrink: 0;
+}
+
+.atelier-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(17, 16, 15, 0.36);
+  backdrop-filter: blur(4px);
+  display: flex;
+  justify-content: flex-end;
+  z-index: 100;
+}
+
+.atelier-sheet {
+  width: min(760px, 94vw);
+  height: 100%;
+  background: var(--at-card);
+  border-left: 1px solid var(--at-border);
+  box-shadow: var(--at-shadow-sheet);
+  display: flex;
+  flex-direction: column;
+  animation: atelierSheetIn 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes atelierSheetIn {
+  from { transform: translateX(32px); opacity: 0.5; }
+  to { transform: translateX(0); opacity: 1; }
+}

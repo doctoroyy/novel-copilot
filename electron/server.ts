@@ -103,6 +103,7 @@ async function createApp(): Promise<Hono<{ Bindings: Env }>> {
   const { storyVaultRoutes } = await import('../src/routes/storyVault.js');
   const { contextPipelineRoutes } = await import('../src/routes/contextPipeline.js');
   const { observabilityRoutes } = await import('../src/routes/observability.js');
+  const { pipelineRoutes } = await import('../src/routes/pipeline.js');
 
   // 挂载纯 Local-First 核心路由（移除云端 admin / credit 与实验性 anime 模块）
   app.route('/api/projects', projectsRoutes);
@@ -117,6 +118,7 @@ async function createApp(): Promise<Hono<{ Bindings: Env }>> {
   app.route('/api/projects', storyVaultRoutes);
   app.route('/api/projects', contextPipelineRoutes);
   app.route('/api/observability', observabilityRoutes);
+  app.route('/api/pipeline', pipelineRoutes);
 
   // SSE 事件流（本地简化版本）
   app.get('/api/events', async (c) => {

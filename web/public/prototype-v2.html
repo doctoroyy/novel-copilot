@@ -1,0 +1,1117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Novel Copilot — 总编指挥台 & 自动化连载流水线</title>
+  <style>
+    :root {
+      --bg-app: #F5F4F0;
+      --bg-card: #FFFFFF;
+      --bg-lane: #ECEAE3;
+      --bg-obsidian: #151514;
+      --bg-obsidian-2: #22211F;
+      --ink-1: #161615;
+      --ink-2: #52504B;
+      --ink-3: #87837A;
+      --border: #E2DFD7;
+      --border-strong: #CCC8BD;
+      --vermilion: #C83E2B;
+      --vermilion-soft: #FBECE9;
+      --jade: #1B7A58;
+      --jade-soft: #E5F5EE;
+      --cobalt: #2758E8;
+      --cobalt-soft: #EAEFFF;
+      --amber: #B26A12;
+      --amber-soft: #FDF3E2;
+      --font-sans: "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-serif: "Songti SC", "Noto Serif SC", "Source Han Serif SC", Georgia, serif;
+      --font-mono: "JetBrains Mono", "SF Mono", Menlo, monospace;
+      --shadow-card: 0 1px 2px rgba(20,20,19,0.05), 0 4px 12px rgba(20,20,19,0.03);
+      --shadow-sheet: -12px 0 40px rgba(20,20,19,0.14);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: var(--bg-app);
+      color: var(--ink-1);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+    }
+
+    .shell {
+      display: grid;
+      grid-template-columns: 64px 1fr;
+      height: 100vh;
+    }
+
+    /* ===== Left Slim Command Rail (64px) ===== */
+    .icon-rail {
+      background: var(--bg-obsidian);
+      color: #A8A49C;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 14px 0;
+      gap: 8px;
+      z-index: 20;
+    }
+
+    .rail-logo {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: var(--vermilion);
+      color: #FFF;
+      font-family: var(--font-serif);
+      font-weight: 700;
+      font-size: 17px;
+      display: grid;
+      place-items: center;
+      margin-bottom: 14px;
+      box-shadow: 0 4px 14px rgba(200, 62, 43, 0.35);
+    }
+
+    .nav-icon-btn {
+      width: 44px;
+      height: 44px;
+      border-radius: 10px;
+      border: none;
+      background: transparent;
+      color: #9A958C;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      position: relative;
+      transition: all 0.15s;
+      font-family: var(--font-sans);
+    }
+    .nav-icon-btn span.ico { font-size: 17px; line-height: 1; }
+    .nav-icon-btn span.lbl { font-size: 9.5px; font-weight: 500; }
+    .nav-icon-btn:hover { background: var(--bg-obsidian-2); color: #F5F4F0; }
+    .nav-icon-btn.active {
+      background: #2C2A27;
+      color: #FFF;
+      box-shadow: inset 2px 0 0 var(--vermilion);
+    }
+    .nav-badge {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 99px;
+      background: var(--vermilion);
+      color: #FFF;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+    }
+
+    .rail-spacer { flex: 1; }
+
+    /* ===== Main Right Area ===== */
+    .main-area {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    /* ===== Top Chief Editor Command Bar ===== */
+    .command-bar {
+      background: var(--bg-card);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+
+    .book-meta {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .book-title {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .engine-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 99px;
+      background: var(--jade-soft);
+      color: var(--jade);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .pulse-dot {
+      width: 7px; height: 7px; border-radius: 50%; background: var(--jade);
+      animation: pulse 1.8s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.85); }
+    }
+
+    /* Mission Dispatcher Input */
+    .mission-box {
+      flex: 1;
+      max-width: 680px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg-app);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 4px 5px 4px 12px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .mission-box:focus-within {
+      border-color: var(--ink-1);
+      background: #FFF;
+    }
+    .mission-box input {
+      flex: 1;
+      border: none;
+      background: transparent;
+      outline: none;
+      font-size: 12.5px;
+      color: var(--ink-1);
+      font-family: var(--font-sans);
+    }
+
+    .telemetry-strip {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-2);
+      flex-shrink: 0;
+    }
+    .telemetry-strip strong { color: var(--ink-1); }
+    .telemetry-strip .jade { color: var(--jade); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 6px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: #FFF;
+      color: var(--ink-1);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s;
+      font-family: var(--font-sans);
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--bg-app); }
+    .btn-dark { background: var(--bg-obsidian); color: #FFF; border-color: var(--bg-obsidian); }
+    .btn-dark:hover { background: #2D2C2A; }
+    .btn-jade { background: var(--jade); color: #FFF; border-color: var(--jade); }
+    .btn-jade:hover { background: #146346; }
+    .btn-vermilion { background: var(--vermilion); color: #FFF; border-color: var(--vermilion); }
+    .btn-vermilion:hover { background: #A93222; }
+    .btn-sm { padding: 4px 9px; font-size: 11.5px; }
+
+    /* ===== Scrollable Workspace Content ===== */
+    .content-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 20px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      min-height: 0;
+    }
+
+    /* ===== Section 1: Needs Chief Editor Decision ===== */
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .section-title {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .decisions-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .decision-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 3.5px solid var(--vermilion);
+      border-radius: 10px;
+      padding: 14px 16px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .decision-card.resolved {
+      border-left-color: var(--jade);
+      opacity: 0.65;
+    }
+    .decision-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 99px;
+      font-family: var(--font-mono);
+    }
+    .pill.red { background: var(--vermilion-soft); color: var(--vermilion); }
+    .pill.jade { background: var(--jade-soft); color: var(--jade); }
+    .pill.cobalt { background: var(--cobalt-soft); color: var(--cobalt); }
+    .pill.amber { background: var(--amber-soft); color: var(--amber); }
+    .pill.gray { background: var(--bg-lane); color: var(--ink-2); }
+
+    .decision-options {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .opt-box {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      background: var(--bg-app);
+      cursor: pointer;
+      transition: all 0.14s;
+    }
+    .opt-box:hover { border-color: var(--ink-1); background: #FFF; }
+    .opt-box .opt-title { font-weight: 600; font-size: 12px; margin-bottom: 3px; }
+    .opt-box .opt-desc { font-size: 11px; color: var(--ink-2); line-height: 1.45; }
+
+    /* ===== Section 2: 5-Stage Autonomous Production Pipeline ===== */
+    .pipeline-board {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(220px, 1fr));
+      gap: 12px;
+      overflow-x: auto;
+      padding-bottom: 8px;
+      flex: 1;
+      min-height: 360px;
+    }
+
+    .lane {
+      background: var(--bg-lane);
+      border-radius: 11px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      min-height: 340px;
+    }
+    .lane-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 4px 4px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-2);
+    }
+    .lane-count {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      background: rgba(255,255,255,0.75);
+      padding: 1px 7px;
+      border-radius: 99px;
+      color: var(--ink-1);
+    }
+
+    .ch-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 11px 12px;
+      box-shadow: var(--shadow-card);
+      cursor: pointer;
+      transition: transform 0.14s, border-color 0.14s, box-shadow 0.14s;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .ch-card:hover {
+      transform: translateY(-1px);
+      border-color: var(--border-strong);
+      box-shadow: 0 6px 18px rgba(20,20,19,0.08);
+    }
+    .ch-card.running {
+      border-color: #B4C6FF;
+      box-shadow: 0 0 0 1px rgba(39, 88, 232, 0.12), var(--shadow-card);
+    }
+    .ch-card.ready-review {
+      border-color: #EBC3BD;
+    }
+
+    .ch-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .ch-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--ink-3);
+    }
+    .ch-title {
+      font-weight: 700;
+      font-size: 13px;
+      color: var(--ink-1);
+      line-height: 1.35;
+    }
+    .ch-goal {
+      font-size: 11.5px;
+      color: var(--ink-2);
+      line-height: 1.45;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .progress-track {
+      height: 5px;
+      border-radius: 99px;
+      background: var(--bg-lane);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: var(--cobalt);
+      transition: width 0.35s ease;
+    }
+    .progress-fill.amber { background: var(--amber); }
+
+    .ch-meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-3);
+      padding-top: 4px;
+      border-top: 1px dashed var(--border);
+    }
+
+    /* ===== Bottom Live Agent Activity Ticker ===== */
+    .live-ticker {
+      background: var(--bg-obsidian);
+      color: #DDD9D0;
+      padding: 8px 20px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+    .ticker-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    /* ===== Slide-Over Chief Editor Inspection Sheet ===== */
+    .sheet-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(20, 20, 19, 0.32);
+      backdrop-filter: blur(2px);
+      display: none;
+      justify-content: flex-end;
+      z-index: 100;
+    }
+    .sheet-backdrop.open { display: flex; }
+
+    .sheet {
+      width: min(740px, 94vw);
+      height: 100%;
+      background: var(--bg-card);
+      box-shadow: var(--shadow-sheet);
+      display: flex;
+      flex-direction: column;
+      animation: slideIn 0.18s ease-out;
+    }
+    @keyframes slideIn {
+      from { transform: translateX(28px); opacity: 0.7; }
+      to { transform: translateX(0); opacity: 1; }
+    }
+
+    .sheet-head {
+      padding: 16px 22px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--bg-app);
+    }
+    .sheet-tabs {
+      display: flex;
+      gap: 4px;
+      padding: 8px 22px;
+      border-bottom: 1px solid var(--border);
+      background: #FFF;
+    }
+    .sheet-tab {
+      border: none;
+      background: transparent;
+      padding: 5px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-2);
+      cursor: pointer;
+    }
+    .sheet-tab.active { background: var(--bg-obsidian); color: #FFF; }
+
+    .sheet-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 22px 26px;
+    }
+
+    .sheet-prose p {
+      font-family: var(--font-serif);
+      font-size: 16px;
+      line-height: 1.95;
+      margin-bottom: 16px;
+      color: var(--ink-1);
+    }
+
+    .score-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    .score-box {
+      background: var(--bg-app);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .score-box .k { font-size: 11px; color: var(--ink-3); }
+    .score-box .v { font-family: var(--font-mono); font-size: 16px; font-weight: 700; margin-top: 2px; }
+
+    .diff-block {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      margin-bottom: 14px;
+      font-family: var(--font-serif);
+      font-size: 14px;
+      line-height: 1.75;
+    }
+    .diff-del { background: #FCECEB; color: #9E2B22; padding: 10px 14px; text-decoration: line-through; }
+    .diff-add { background: #E9F6EE; color: #195D3E; padding: 10px 14px; }
+
+    .sheet-footer {
+      padding: 12px 22px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-app);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .sheet-footer input {
+      flex: 1;
+      padding: 8px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: #FFF;
+      font-size: 12.5px;
+      outline: none;
+    }
+
+    /* Secondary Views (Vault / Telemetry / Inbox) */
+    .view-panel {
+      display: none;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .view-panel.active { display: flex; }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      box-shadow: var(--shadow-card);
+    }
+    .card h3 { font-size: 13.5px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <!-- ===== LEFT SLIM ICON RAIL ===== -->
+    <aside class="icon-rail">
+      <div class="rail-logo">墨</div>
+      <button class="nav-icon-btn active" onclick="switchView('pipeline', this)" title="生产流水线">
+        <span class="ico">⚡</span>
+        <span class="lbl">流水线</span>
+      </button>
+      <button class="nav-icon-btn" onclick="switchView('inbox', this)" title="总编审批收件箱">
+        <span class="ico">📥</span>
+        <span class="lbl">审批</span>
+        <span class="nav-badge" id="inbox-badge">2</span>
+      </button>
+      <button class="nav-icon-btn" onclick="switchView('vault', this)" title="自动维护的故事资产库">
+        <span class="ico">🧬</span>
+        <span class="lbl">资料库</span>
+      </button>
+      <button class="nav-icon-btn" onclick="switchView('telemetry', this)" title="Agent 观测与黄金评测">
+        <span class="ico">📊</span>
+        <span class="lbl">评测</span>
+      </button>
+      <div class="rail-spacer"></div>
+      <button class="nav-icon-btn" onclick="alert('本地 BYOK 模型配置：Claude Sonnet 4 / DeepSeek / Ollama')" title="模型与本地设置">
+        <span class="ico">⚙</span>
+        <span class="lbl">设置</span>
+      </button>
+    </aside>
+
+    <!-- ===== MAIN RIGHT AREA ===== -->
+    <div class="main-area">
+      <!-- TOP CHIEF EDITOR COMMAND BAR -->
+      <header class="command-bar">
+        <div class="book-meta">
+          <span class="book-title">《青云残符》</span>
+          <span class="pill gray">第 1 卷 · 14/300 章</span>
+          <span class="engine-pill"><span class="pulse-dot"></span>本地引擎在线</span>
+        </div>
+
+        <div class="mission-box">
+          <span style="color:var(--vermilion);font-weight:700;">✦</span>
+          <input id="mission-input" type="text" value="自动推进第 17 章：林远夜潜书房截获密约，≥2500字，质检≥82分自动进入待验收" />
+          <button class="btn btn-dark btn-sm" id="dispatch-btn" onclick="dispatchAutonomousMission()">▶ 下发自主任务</button>
+        </div>
+
+        <div class="telemetry-strip">
+          <span>均分 <strong class="jade">88.4</strong></span>
+          <span>缓存 <strong class="jade">93%</strong></span>
+          <span>均章 <strong>$0.018</strong></span>
+        </div>
+      </header>
+
+      <!-- ===== SCROLLABLE WORKSPACE ===== -->
+      <div class="content-scroll">
+        <!-- ========== VIEW 1: PIPELINE COMMAND CENTER (DEFAULT) ========== -->
+        <div class="view-panel active" id="view-pipeline">
+          <!-- Section 1: Chief Editor Decisions -->
+          <div>
+            <div class="section-head">
+              <div class="section-title">
+                <span style="color:var(--vermilion);">●</span>
+                <span>需要总编拍板（<span id="decision-count">2</span>）</span>
+                <span style="font-weight:400;color:var(--ink-3);font-size:12px;">— 你只管定方向和验收，其余 Agent 全自动推进</span>
+              </div>
+            </div>
+
+            <div class="decisions-grid">
+              <!-- Decision A: Story Fork -->
+              <div class="decision-card" id="decision-fork">
+                <div class="decision-top">
+                  <span style="font-weight:700;font-size:13.5px;">第 16 章剧情分叉拍板：大长老败露后的结局</span>
+                  <span class="pill red" id="fork-pill">阻塞第 16 章起草</span>
+                </div>
+                <div style="font-size:12px;color:var(--ink-2);">
+                  Agent 推演了后续 10 章伏笔链，发现这里决定第一卷中盘反派格局，请总编拍板：
+                </div>
+                <div class="decision-options" id="fork-options">
+                  <div class="opt-box" onclick="resolveFork('方案 A：大长老断臂逃入青云宗，留作中盘 Boss')">
+                    <div class="opt-title">方案 A · 断臂逃遁（推荐）</div>
+                    <div class="opt-desc">追读张力 +14%，保住青云宗内应线索，第 25 章宗门大比引爆复仇高潮。</div>
+                  </div>
+                  <div class="opt-box" onclick="resolveFork('方案 B：当众伏诛，直接引出青云宗执法长老亲临')">
+                    <div class="opt-title">方案 B · 当众伏诛（强爽点）</div>
+                    <div class="opt-desc">本章爽点拉满，但需提前释放“执法长老”支线，节奏加快 5 章。</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Decision B: QC Auto-Repair Approval -->
+              <div class="decision-card" id="decision-qc">
+                <div class="decision-top">
+                  <span style="font-weight:700;font-size:13.5px;">第 14 章自动质检修补已完成（79 → 91 分）</span>
+                  <span class="pill jade" id="qc-pill">待终审放行</span>
+                </div>
+                <div style="font-size:12px;color:var(--ink-2);">
+                  Agent 检测到第 3 段 AI 腔超标及第 6 段祖符灼痕未呼应，已自动完成 1 轮自愈修补，全部 8 项门禁通过。
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;">
+                  <span style="font-family:var(--font-mono);font-size:11px;color:var(--ink-3);">自愈耗时 2.1s · 缓存 94% · $0.004</span>
+                  <div style="display:flex;gap:6px;">
+                    <button class="btn btn-sm" onclick="openSheet('ch14', 'diff')">看 Diff &amp; 正文</button>
+                    <button class="btn btn-jade btn-sm" onclick="approveChapter('ch14')">✓ 批准定稿</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 2: 5-Stage Autonomous Production Pipeline -->
+          <div style="flex:1;display:flex;flex-direction:column;">
+            <div class="section-head">
+              <div class="section-title">
+                <span>连载自动生产流水线</span>
+                <span class="pill cobalt">Agent 自主运转中</span>
+              </div>
+              <div style="font-size:11.5px;color:var(--ink-3);">点击任意章节卡打开「总编终审抽屉」查看正文、Diff、质检分与执行 Trace</div>
+            </div>
+
+            <div class="pipeline-board">
+              <!-- Lane 1: Blueprint -->
+              <div class="lane" id="lane-blueprint">
+                <div class="lane-head"><span>1. 规划 &amp; 蓝图</span><span class="lane-count" id="cnt-blueprint">1</span></div>
+                <div class="ch-card" id="card-ch16" onclick="openSheet('ch16', 'prose')">
+                  <div class="ch-card-top">
+                    <span class="ch-num">CH.016</span>
+                    <span class="pill red" id="badge-ch16">等总编拍板</span>
+                  </div>
+                  <div class="ch-title">血契对质，宗门来使</div>
+                  <div class="ch-goal">林远当众亮出书房截获的灵田密约，大长老狗急跳墙……</div>
+                  <div class="ch-meta-row"><span>3 个场景节拍</span><span>预算 4.0k</span></div>
+                </div>
+              </div>
+
+              <!-- Lane 2: Drafting -->
+              <div class="lane" id="lane-drafting">
+                <div class="lane-head"><span>2. Agent 起草中</span><span class="lane-count" id="cnt-drafting">1</span></div>
+                <div class="ch-card running" id="card-ch15" onclick="openSheet('ch15', 'trace')">
+                  <div class="ch-card-top">
+                    <span class="ch-num">CH.015</span>
+                    <span class="pill cobalt">起草第 2 场…</span>
+                  </div>
+                  <div class="ch-title">夜探大长老院</div>
+                  <div class="ch-goal">借夜色潜入书房暗格，用残缺祖符屏蔽阵法探测。</div>
+                  <div class="progress-track"><div class="progress-fill" style="width:68%;"></div></div>
+                  <div class="ch-meta-row"><span>2 轮 · 缓存 93%</span><span>1,840 字</span></div>
+                </div>
+              </div>
+
+              <!-- Lane 3: Auto QC & Self-Heal -->
+              <div class="lane" id="lane-qc">
+                <div class="lane-head"><span>3. 自动质检 &amp; 自愈</span><span class="lane-count" id="cnt-qc">0</span></div>
+                <div style="font-size:11.5px;color:var(--ink-3);text-align:center;padding:28px 10px;" id="empty-qc">
+                  低于 82 分的草稿会自动进入此列执行自愈修补
+                </div>
+              </div>
+
+              <!-- Lane 4: Ready for Chief Editor -->
+              <div class="lane" id="lane-review">
+                <div class="lane-head"><span>4. 待总编验收</span><span class="lane-count" id="cnt-review">1</span></div>
+                <div class="ch-card ready-review" id="card-ch14" onclick="openSheet('ch14', 'prose')">
+                  <div class="ch-card-top">
+                    <span class="ch-num">CH.014</span>
+                    <span class="pill jade">质检 91 分</span>
+                  </div>
+                  <div class="ch-title">演武台血印</div>
+                  <div class="ch-goal">当众撕毁退婚书，祖符反噬赵使者，夹层发现大长老私印。</div>
+                  <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                    <span class="pill jade">钩子强</span>
+                    <span class="pill gray">已自愈 2 处</span>
+                  </div>
+                  <div class="ch-meta-row"><span>2,640 字</span><span>$0.017</span></div>
+                </div>
+              </div>
+
+              <!-- Lane 5: Committed -->
+              <div class="lane" id="lane-committed">
+                <div class="lane-head"><span>5. 已定稿 &amp; 记忆入库</span><span class="lane-count" id="cnt-committed">2</span></div>
+                <div class="ch-card" onclick="openSheet('ch13', 'prose')">
+                  <div class="ch-card-top">
+                    <span class="ch-num">CH.013</span>
+                    <span class="pill jade">✓ 88 分</span>
+                  </div>
+                  <div class="ch-title">退婚使者入城</div>
+                  <div class="ch-goal">赵使者高调入城，大长老暗中接风，林远察觉异样。</div>
+                  <div class="ch-meta-row"><span>2,520 字</span><span>记忆已同步</span></div>
+                </div>
+                <div class="ch-card" onclick="openSheet('ch12', 'prose')">
+                  <div class="ch-card-top">
+                    <span class="ch-num">CH.012</span>
+                    <span class="pill jade">✓ 86 分</span>
+                  </div>
+                  <div class="ch-title">寒潭试剑</div>
+                  <div class="ch-goal">后山寒潭初现祖符异动，埋下吞噬灵压伏笔。</div>
+                  <div class="ch-meta-row"><span>2,810 字</span><span>记忆已同步</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ========== VIEW 2: APPROVAL INBOX ========== -->
+        <div class="view-panel" id="view-inbox">
+          <div class="section-head">
+            <div class="section-title">📥 总编审批收件箱</div>
+            <span style="font-size:12px;color:var(--ink-3);">所有需要人类拍板的剧情分叉、质检放行、设定变更都汇总于此</span>
+          </div>
+          <div class="card">
+            <h3><span>1. 第 16 章剧情分叉拍板</span><span class="pill red">阻塞流水线</span></h3>
+            <p style="color:var(--ink-2);margin-bottom:12px;">大长老败露后是「断臂逃遁留作中盘 Boss」还是「当众伏诛引出执法长老」？在「流水线」页可直接一键拍板。</p>
+            <button class="btn btn-dark btn-sm" onclick="switchView('pipeline', document.querySelectorAll('.nav-icon-btn')[0])">去流水线拍板 →</button>
+          </div>
+          <div class="card">
+            <h3><span>2. 第 14 章《演武台血印》终审放行</span><span class="pill jade">自动质检 91 分</span></h3>
+            <p style="color:var(--ink-2);margin-bottom:12px;">已完成 AI 腔自愈修补与伏笔校验，可点开终审抽屉核对 Diff 后一键定稿入库。</p>
+            <button class="btn btn-jade btn-sm" onclick="openSheet('ch14', 'diff')">打开终审抽屉</button>
+          </div>
+        </div>
+
+        <!-- ========== VIEW 3: STORY VAULT ========== -->
+        <div class="view-panel" id="view-vault">
+          <div class="section-head">
+            <div class="section-title">🧬 故事资产库（Agent 自动维护 · 变更需总编确认）</div>
+          </div>
+          <div class="grid-3">
+            <div class="card">
+              <h3><span>核心人物状态</span><span class="pill jade">自动同步至第 14 章</span></h3>
+              <p style="font-size:12px;color:var(--ink-2);line-height:1.7;">
+                <strong>林远</strong>：丹田初启（刚吞噬三成灵压），右掌留有祖符灼痕。<br/>
+                <strong>大长老</strong>：勾结青云宗已现朱砂私印线索，对林远起杀心。
+              </p>
+            </div>
+            <div class="card">
+              <h3><span>未闭环伏笔监控</span><span class="pill amber">2 条高优</span></h3>
+              <p style="font-size:12px;color:var(--ink-2);line-height:1.7;">
+                1. 婚书夹层朱砂私印（第 14 章埋入，计划第 16 章回收）<br/>
+                2. 残缺祖符真正来历（第 1 章埋入，长线主伏笔）
+              </p>
+            </div>
+            <div class="card">
+              <h3><span>硬性文风与红线</span><span class="pill red">自动门禁生效</span></h3>
+              <p style="font-size:12px;color:var(--ink-2);line-height:1.7;">
+                禁用词：微微一笑 / 缓缓 / 宛如 / 不禁 / 涌上心头。<br/>
+                单章红线：≥ 2,500 字，章末必须留追读钩子。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- ========== VIEW 4: TELEMETRY & EVALS ========== -->
+        <div class="view-panel" id="view-telemetry">
+          <div class="section-head">
+            <div class="section-title">📊 Agent 观测与黄金评测体系</div>
+            <button class="btn btn-dark btn-sm" onclick="runEvalDemo(this)">▶ 立即运行 5 场景黄金评测</button>
+          </div>
+          <div class="score-grid">
+            <div class="score-box"><div class="k">端到端一次通过率</div><div class="v" style="color:var(--jade);">92%</div></div>
+            <div class="score-box"><div class="k">平均每章成本</div><div class="v">$0.018</div></div>
+            <div class="score-box"><div class="k">Prompt 缓存命中</div><div class="v" style="color:var(--jade);">93.1%</div></div>
+            <div class="score-box"><div class="k">黄金评测均分</div><div class="v" id="eval-avg-score">88.4</div></div>
+          </div>
+          <div class="card">
+            <h3><span>最近一次回归评测：novel-copilot-golden-v1</span><span class="pill jade" id="eval-verdict-pill">5/5 PASS · IMPROVED +3.6</span></h3>
+            <p style="font-size:12px;color:var(--ink-2);line-height:1.8;font-family:var(--font-mono);">
+              ✅ [golden_opening]  玄幻黄金开篇 — 89/100 (2 turns, cache 91%)<br/>
+              ✅ [continuity]      都市连载连续性 — 86/100 (2 turns, cache 92%)<br/>
+              ✅ [foreshadow]      悬疑伏笔回收 — 88/100 (2 turns, cache 93%)<br/>
+              ✅ [dialogue_pacing] 古言宅斗对白 — 87/100 (2 turns, cache 91%)<br/>
+              ✅ [token_budget]    长篇预算纪律 — 92/100 (2 turns, 4.1k/12k tok)
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- BOTTOM LIVE AGENT TICKER -->
+      <footer class="live-ticker">
+        <div class="ticker-left" id="ticker-text">
+          <span style="color:#4ADE80;">● LIVE</span>
+          <span>[CH.015] Agent 正在调用 tool: read_story_vault(pending_foreshadowing) → 命中 2 条伏笔 · 缓存命中 93%</span>
+        </div>
+        <span>SQLite Local-First · anthropic_direct (claude-sonnet-4)</span>
+      </footer>
+    </div>
+  </div>
+
+  <!-- ===== SLIDE-OVER CHIEF EDITOR INSPECTION SHEET ===== -->
+  <div class="sheet-backdrop" id="sheet-backdrop" onclick="if(event.target===this)closeSheet()">
+    <div class="sheet">
+      <div class="sheet-head">
+        <div>
+          <div style="font-weight:700;font-size:15px;" id="sheet-title">CH.014 · 演武台血印（总编终审）</div>
+          <div style="font-size:11.5px;color:var(--ink-3);" id="sheet-sub">2,640 字 · 综合质检 91/100 · 已通过 8/8 门禁 · 成本 $0.017</div>
+        </div>
+        <button class="btn btn-sm" onclick="closeSheet()">关闭 ✕</button>
+      </div>
+
+      <div class="sheet-tabs">
+        <button class="sheet-tab active" id="stab-prose" onclick="switchSheetTab('prose')">正文审阅</button>
+        <button class="sheet-tab" id="stab-diff" onclick="switchSheetTab('diff')">自愈 Diff (2)</button>
+        <button class="sheet-tab" id="stab-trace" onclick="switchSheetTab('trace')">Agent Trace &amp; 上下文</button>
+      </div>
+
+      <div class="sheet-body">
+        <div id="sbody-prose">
+          <div class="score-grid">
+            <div class="score-box"><div class="k">章末钩子</div><div class="v" style="color:var(--jade);">94</div></div>
+            <div class="score-box"><div class="k">冲突与代价</div><div class="v" style="color:var(--jade);">91</div></div>
+            <div class="score-box"><div class="k">人物连续性</div><div class="v" style="color:var(--jade);">90</div></div>
+            <div class="score-box"><div class="k">去 AI 腔</div><div class="v" style="color:var(--jade);">89</div></div>
+          </div>
+          <div class="sheet-prose">
+            <p>演武台上的风卷着碎雪，刮得人脸上生疼。赵使者站在高台边缘，指尖一抖，一纸婚书直直甩向林远面门：“签了这份退婚书，再把城东三亩灵田契约交出来，青云宗还能留你一条生路。”</p>
+            <p>赵使者脸色一沉，炼气六层的灵压轰然砸落，逼得前排弟子连连后退。他冷笑道：“一个经脉尽毁的废物，也敢跟我讲规矩？”</p>
+            <p>压力临身的瞬间，林远掌心那道沉寂三年的残缺祖符突然滚烫，像一张饥饿的嘴，竟将涌来的灵压硬生生撕开一道口子，倒灌进他枯竭的丹田！</p>
+            <p>演武台死寂一片。林远低头扫过地上的残纸，忽然瞳孔一缩——撕裂的婚书夹层里，赫然印着一枚沾着朱砂的林家大长老私印，而台下最前排，大长老正死死盯着他微红发烫的右手，嘴角缓缓勾起一抹森冷的笑。</p>
+          </div>
+        </div>
+
+        <div id="sbody-diff" class="hidden">
+          <div style="font-size:12px;color:var(--ink-2);margin-bottom:12px;">
+            Agent 质检后自动触发 1 轮自愈修补，总编确认后即刻定稿并同步更新 Story Vault：
+          </div>
+          <div class="diff-block">
+            <div class="diff-del">− 赵使者微微一笑，缓缓释放出炼气六层的灵压，宛如泰山压顶般涌向林远，令台下众人不禁叹为观止。</div>
+            <div class="diff-add">+ 赵使者脸色一沉，炼气六层的灵压轰然砸落，逼得前排弟子连连后退。他冷笑道：“一个经脉尽毁的废物，也敢跟我讲规矩？”</div>
+          </div>
+          <div class="diff-block">
+            <div class="diff-del">− 大长老正死死盯着他的右手，嘴角缓缓勾起一抹森冷的笑。</div>
+            <div class="diff-add">+ 大长老正死死盯着他微红发烫的右手，嘴角缓缓勾起一抹森冷的笑。</div>
+          </div>
+        </div>
+
+        <div id="sbody-trace" class="hidden">
+          <div class="card" style="font-family:var(--font-mono);font-size:11.5px;line-height:1.9;color:var(--ink-2);">
+            <strong>Run ID:</strong> run_9f3a1c8e · <strong>Prompt Hash:</strong> 8eacaaee<br/>
+            #1 context_build · 4ms · 4,120 / 15,000 tok (林远/大长老/文风红线/近3章摘要)<br/>
+            #2 llm_turn (turn_1) · 680ms · cache_read: 3,840 (93%)<br/>
+            #3 tool_call · read_story_vault(pending_foreshadowing) · 2ms<br/>
+            #4 llm_turn (turn_2) · 2,410ms · output: 1,920 tok · submit_proposal<br/>
+            #5 eval_gate · 18ms · 初评 79 分 → 自动触发 self_repair<br/>
+            #6 llm_turn (repair_1) · 1,120ms · cache_read: 4,050 · 终评 91 分 PASS
+          </div>
+        </div>
+      </div>
+
+      <div class="sheet-footer">
+        <input id="reject-note" type="text" placeholder="不满意？直接输入总编批注打回给 Agent 重修（如：把反击台词写得更狠）..." />
+        <button class="btn" onclick="rejectToAgent()">↺ 批注打回重修</button>
+        <button class="btn btn-jade" onclick="approveChapter(activeSheetChapter)">✓ 批准定稿 &amp; 入库</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let pendingDecisions = 2;
+    let activeSheetChapter = 'ch14';
+    let nextNewChapter = 17;
+
+    function switchView(name, btn) {
+      document.querySelectorAll('.nav-icon-btn').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      document.querySelectorAll('.view-panel').forEach(p => p.classList.remove('active'));
+      document.getElementById(`view-${name}`).classList.add('active');
+    }
+
+    function updateDecisionCount(delta) {
+      pendingDecisions = Math.max(0, pendingDecisions + delta);
+      document.getElementById('decision-count').textContent = pendingDecisions;
+      const badge = document.getElementById('inbox-badge');
+      badge.textContent = pendingDecisions;
+      badge.style.display = pendingDecisions > 0 ? 'grid' : 'none';
+    }
+
+    function resolveFork(choice) {
+      const card = document.getElementById('decision-fork');
+      if (card.classList.contains('resolved')) return;
+      card.classList.add('resolved');
+      document.getElementById('fork-pill').textContent = '已拍板放行';
+      document.getElementById('fork-pill').className = 'pill jade';
+      document.getElementById('fork-options').innerHTML =
+        `<div style="grid-column:1/-1;font-size:12px;color:var(--jade);font-weight:600;">✓ 总编已拍板：${choice} — Agent 已解除阻塞并开始起草第 16 章</div>`;
+
+      // Move CH.016 from blueprint to drafting
+      const ch16 = document.getElementById('card-ch16');
+      document.getElementById('badge-ch16').textContent = '起草中…';
+      document.getElementById('badge-ch16').className = 'pill cobalt';
+      ch16.classList.add('running');
+      document.getElementById('lane-drafting').appendChild(ch16);
+      recountLanes();
+      updateDecisionCount(-1);
+      setTicker(`[CH.016] 已按总编拍板方向解除阻塞，Agent 启动起草 (缓存命中 94%)`);
+    }
+
+    function approveChapter(chId) {
+      const card = document.getElementById(`card-${chId}`);
+      if (card) {
+        card.classList.remove('ready-review', 'running');
+        const pill = card.querySelector('.pill');
+        if (pill) { pill.textContent = '✓ 已定稿'; pill.className = 'pill jade'; }
+        document.getElementById('lane-committed').appendChild(card);
+        recountLanes();
+      }
+      if (chId === 'ch14') {
+        const dec = document.getElementById('decision-qc');
+        if (!dec.classList.contains('resolved')) {
+          dec.classList.add('resolved');
+          document.getElementById('qc-pill').textContent = '已定稿入库';
+          updateDecisionCount(-1);
+        }
+      }
+      closeSheet();
+      setTicker(`[${chId.toUpperCase()}] 总编已批准定稿 → 自动更新滚动摘要、人物状态与 Story Vault 完毕`);
+    }
+
+    function rejectToAgent() {
+      const note = document.getElementById('reject-note').value.trim() || '按总编意见加强冲突与结尾钩子';
+      const card = document.getElementById(`card-${activeSheetChapter}`);
+      if (card) {
+        card.classList.remove('ready-review');
+        card.classList.add('running');
+        const pill = card.querySelector('.pill');
+        if (pill) { pill.textContent = '按批注重修中…'; pill.className = 'pill cobalt'; }
+        document.getElementById('lane-drafting').appendChild(card);
+        recountLanes();
+      }
+      document.getElementById('reject-note').value = '';
+      closeSheet();
+      setTicker(`[${activeSheetChapter.toUpperCase()}] 已打回 Agent 重修，附带总编批注：「${note}」`);
+    }
+
+    function dispatchAutonomousMission() {
+      const chNum = nextNewChapter++;
+      const chId = `ch${chNum}`;
+      const missionText = document.getElementById('mission-input').value.trim();
+
+      const card = document.createElement('div');
+      card.className = 'ch-card running';
+      card.id = `card-${chId}`;
+      card.onclick = () => openSheet(chId, 'prose');
+      card.innerHTML = `
+        <div class="ch-card-top">
+          <span class="ch-num">CH.0${chNum}</span>
+          <span class="pill cobalt" id="pill-${chId}">构建上下文…</span>
+        </div>
+        <div class="ch-title">夜潜书房截获密约</div>
+        <div class="ch-goal">${missionText}</div>
+        <div class="progress-track"><div class="progress-fill" id="bar-${chId}" style="width:20%;"></div></div>
+        <div class="ch-meta-row"><span id="meta-${chId}">1 轮 · 缓存 93%</span><span>自主运行</span></div>
+      `;
+      document.getElementById('lane-drafting').appendChild(card);
+      recountLanes();
+      setTicker(`[CH.0${chNum}] 已领取总编任务 → 构建 ContextPackage (4,080 tok) 并启动 Agent 起草…`);
+
+      // Simulate autonomous stage progression: Drafting -> Auto QC -> Ready for Review
+      setTimeout(() => {
+        document.getElementById(`bar-${chId}`).style.width = '72%';
+        document.getElementById(`bar-${chId}`).classList.add('amber');
+        document.getElementById(`pill-${chId}`).textContent = '自动质检 89 分';
+        document.getElementById(`pill-${chId}`).className = 'pill amber';
+        document.getElementById('empty-qc').style.display = 'none';
+        document.getElementById('lane-qc').appendChild(card);
+        recountLanes();
+        setTicker(`[CH.0${chNum}] 草稿完成 (2,710 字) → 自动质检 89/100，全部门禁通过`);
+      }, 1500);
+
+      setTimeout(() => {
+        card.classList.remove('running');
+        card.classList.add('ready-review');
+        document.getElementById(`pill-${chId}`).textContent = '质检 89 分 · 待验收';
+        document.getElementById(`pill-${chId}`).className = 'pill jade';
+        document.getElementById(`meta-${chId}`).textContent = '2,710 字 · $0.016';
+        document.getElementById('lane-review').appendChild(card);
+        recountLanes();
+        setTicker(`[CH.0${chNum}] 已自动推送至「待总编验收」，点开即可终审放行`);
+      }, 3100);
+    }
+
+    function openSheet(chId, tab) {
+      activeSheetChapter = chId;
+      document.getElementById('sheet-title').textContent = `${chId.toUpperCase()} · 总编终审抽屉`;
+      document.getElementById('sheet-backdrop').classList.add('open');
+      switchSheetTab(tab || 'prose');
+    }
+    function closeSheet() {
+      document.getElementById('sheet-backdrop').classList.remove('open');
+    }
+    function switchSheetTab(tab) {
+      ['prose', 'diff', 'trace'].forEach(t => {
+        document.getElementById(`stab-${t}`).classList.toggle('active', t === tab);
+        document.getElementById(`sbody-${t}`).classList.toggle('hidden', t !== tab);
+      });
+    }
+
+    function recountLanes() {
+      ['blueprint', 'drafting', 'qc', 'review', 'committed'].forEach(l => {
+        const count = document.querySelectorAll(`#lane-${l} .ch-card`).length;
+        document.getElementById(`cnt-${l}`).textContent = count;
+      });
+    }
+
+    function setTicker(msg) {
+      document.getElementById('ticker-text').innerHTML = `<span style="color:#4ADE80;">● LIVE</span><span>${msg}</span>`;
+    }
+
+    function runEvalDemo(btn) {
+      btn.textContent = '评测中…';
+      btn.disabled = true;
+      setTimeout(() => {
+        btn.textContent = '▶ 立即运行 5 场景黄金评测';
+        btn.disabled = false;
+        document.getElementById('eval-avg-score').textContent = '89.2';
+        document.getElementById('eval-verdict-pill').textContent = '5/5 PASS · IMPROVED +0.8';
+      }, 650);
+    }
+  </script>
+</body>
+</html>
