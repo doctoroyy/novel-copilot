@@ -42,6 +42,29 @@ async function createApp(): Promise<Hono<{ Bindings: Env }>> {
     console.log('[Server] 已创建本地默认用户');
   }
 
+  // 启动时回收上次进程异常退出遗留的“僵尸运行中任务”，避免前端永久卡在运行状态
+  try {
+    const now = Date.now();
+    const recovered = env.DB.prepare(`
+      UPDATE generation_tasks
+      SET status = 'failed',
+          current_message = '应用重启导致上次后台任务中断，请重新发起',
+          error_message = '应用重启导致上次后台任务中断，请重新发起',
+          updated_at = ?
+      WHERE status = 'running'
+    `).run(now);
+    if (recovered.changes > 0) {
+      console.log(`[Server] 已回收 ${recovered.changes} 个上次退出遗留的运行中任务`);
+    }
+    env.DB.prepare(`
+      UPDATE qc_reports
+      SET status = 'failed', updated_at = ?
+      WHERE status IN ('running', 'repairing')
+    `).run(now);
+  } catch (err) {
+    console.warn('[Server] 回收遗留任务时跳过:', (err as Error).message);
+  }
+
   const app = new Hono<{ Bindings: Env }>();
 
   // CORS（允许前端开发服务器访问）
@@ -77,13 +100,10 @@ async function createApp(): Promise<Hono<{ Bindings: Env }>> {
   const { editingRoutes } = await import('../src/routes/editing.js');
   const { agentRoutes } = await import('../src/routes/agent.js');
   const { qcRoutes } = await import('../src/routes/qc.js');
-  const { adminRoutes } = await import('../src/routes/admin.js');
-  const { creditRoutes } = await import('../src/routes/credit.js');
-  const { animeRoutes } = await import('../src/routes/anime.js');
   const { storyVaultRoutes } = await import('../src/routes/storyVault.js');
   const { contextPipelineRoutes } = await import('../src/routes/contextPipeline.js');
 
-  // 挂载路由（不需要认证中间件，外层已注入用户上下文）
+  // 挂载纯 Local-First 核心路由（移除云端 admin / credit 与实验性 anime 模块）
   app.route('/api/projects', projectsRoutes);
   app.route('/api/config', configRoutes);
   app.route('/api', generationRoutes);
@@ -93,9 +113,6 @@ async function createApp(): Promise<Hono<{ Bindings: Env }>> {
   app.route('/api/context', contextRoutes);
   app.route('/api/agent', agentRoutes);
   app.route('/api/projects', qcRoutes);
-  app.route('/api/admin', adminRoutes);
-  app.route('/api/credit', creditRoutes);
-  app.route('/api/anime', animeRoutes);
   app.route('/api/projects', storyVaultRoutes);
   app.route('/api/projects', contextPipelineRoutes);
 
@@ -323,14 +340,16 @@ async function registerQueueConsumer(env: LocalEnv): Promise<void> {
 export async function startServer(): Promise<number> {
   const honoApp = await createApp();
   const port = Number(process.env.SIDECAR_PORT) || 8787;
+  const hostname = process.env.SIDECAR_HOST || '127.0.0.1';
 
   return new Promise((resolve, reject) => {
     try {
       server = serve({
         fetch: honoApp.fetch,
         port,
+        hostname,
       }, (info) => {
-        console.log(`[Server] 本地后端已启动: http://localhost:${info.port}`);
+        console.log(`[Server] 本地后端已启动: http://${hostname}:${info.port}`);
         resolve(info.port);
       });
     } catch (error) {
@@ -344,8 +363,16 @@ export async function startServer(): Promise<number> {
  */
 export async function stopServer(): Promise<void> {
   if (server) {
-    server.close();
+    const currentServer = server;
     server = null;
+
+    // Close long-lived SSE connections before closing SQLite. Otherwise their
+    // polling timers can race with closeDb() and log noisy "database closed"
+    // errors during normal application shutdown.
+    await new Promise<void>((resolve) => {
+      currentServer.close(() => resolve());
+      currentServer.closeAllConnections?.();
+    });
     console.log('[Server] 本地后端已停止');
   }
 

@@ -19,11 +19,10 @@ const BiblePage = lazyWithRecovery('BiblePage', () => import('./pages/project/Bi
 const SummaryPage = lazyWithRecovery('SummaryPage', () => import('./pages/project/SummaryPage'));
 const SettingsPage = lazyWithRecovery('SettingsPage', () => import('./pages/project/SettingsPage'));
 const CharactersPage = lazyWithRecovery('CharactersPage', () => import('./pages/project/CharactersPage'));
-const AnimePage = lazyWithRecovery('AnimePage', () => import('./pages/project/AnimePage'));
 const QualityPage = lazyWithRecovery('QualityPage', () => import('./pages/project/QualityPage'));
 const StoryVaultPage = lazyWithRecovery('StoryVaultPage', () => import('./pages/project/StoryVaultPage'));
 const BlueprintPage = lazyWithRecovery('BlueprintPage', () => import('./pages/project/BlueprintPage'));
-// Local-first: Admin/credit 云端入口不进入桌面主路径
+// 纯 Local-First 桌面端：云端 Admin / Credit 与 Anime 模块已移除
 
 function RouteLoadingFallback() {
   return (
@@ -62,9 +61,6 @@ export default function App() {
                         <Route path="project/:projectId/chapters" element={<ChaptersPage />} />
                         <Route path="project/:projectId/characters" element={<CharactersPage />} />
                         <Route path="project/:projectId/quality" element={<QualityPage />} />
-                        {/* Anime 暂沉到 Labs：路由保留兼容 */}
-                        <Route path="project/:projectId/anime" element={<AnimePage />} />
-                        <Route path="project/:projectId/anime/episode/:episodeId" element={<AnimePage />} />
                       </Route>
                       <Route path="*" element={<Navigate to="/" replace />} />
                     </Routes>

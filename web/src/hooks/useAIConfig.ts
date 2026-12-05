@@ -4,7 +4,9 @@ export {
   AIConfigProvider, 
   getAIConfigHeaders, 
   PROVIDER_MODELS,
-  BUILTIN_PROVIDER_PRESETS
+  BUILTIN_PROVIDER_PRESETS,
+  isLocalProvider,
+  getEffectiveApiKey
 } from '@/contexts/AIConfigContext';
 
 export type { AIConfig, AIProvider } from '@/contexts/AIConfigContext';

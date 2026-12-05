@@ -1101,7 +1101,7 @@ function buildExistingVolumesDetailedContext(
   }).join('\n\n');
 }
 
-async function generateVolumeChapterBatch(
+export async function generateVolumeChapterBatch(
   aiConfig: AIConfig,
   args: {
     bible: string;
@@ -1117,7 +1117,8 @@ async function generateVolumeChapterBatch(
     generatedChapters?: ChapterOutline[];
     /** 之前所有已完成的卷（含章节），用于构建全局大纲上下文 */
     previousVolumes?: Array<Omit<VolumeOutline, 'chapters'> & { chapters?: ChapterOutline[] }>;
-  }
+  },
+  generateTextCall: typeof generateTextWithRetry = generateTextWithRetry,
 ): Promise<ChapterOutline[]> {
   const {
     bible,
@@ -1238,12 +1239,51 @@ ${batchSpecificConstraints}
 
   for (let parseAttempt = 0; parseAttempt < parseRetryLimit; parseAttempt++) {
     const estimatedTokens = Math.max(2048, batchChapterCount * 120);
-    const raw = await generateTextWithRetry(aiConfig, {
-      system,
-      prompt,
-      temperature: 0.6 + parseAttempt * 0.05,
-      maxTokens: estimatedTokens,
-    });
+    let raw: string;
+    try {
+      raw = await generateTextCall(aiConfig, {
+        system,
+        prompt,
+        temperature: 0.6 + parseAttempt * 0.05,
+        maxTokens: estimatedTokens,
+      }, 3, { retryOnTruncated: batchChapterCount <= 1 });
+    } catch (error) {
+      const errorMessage = (error as Error)?.message || String(error);
+      const wasTruncated = /输出被截断|truncated|stopreason=(length|max_tokens|maxtokens)/i.test(errorMessage);
+      if (!wasTruncated || batchChapterCount <= 1) {
+        throw error;
+      }
+
+      const middleChapter = batchStartChapter + Math.floor(batchChapterCount / 2) - 1;
+      console.warn(
+        `[generateVolumeChapters] 批次 ${batchIndex + 1}/${totalBatches} 输出达到模型上限，将第 ${batchStartChapter}-${batchEndChapter} 章拆成两次生成`
+      );
+
+      const batchArgs = {
+        bible,
+        masterOutline,
+        volume,
+        batchIndex,
+        totalBatches,
+        previousVolumeSummary,
+        minChapterWords,
+        actualStorySummary,
+        previousVolumes,
+      };
+      const firstHalf = await generateVolumeChapterBatch(aiConfig, {
+        ...batchArgs,
+        batchStartChapter,
+        batchEndChapter: middleChapter,
+        generatedChapters,
+      }, generateTextCall);
+      const secondHalf = await generateVolumeChapterBatch(aiConfig, {
+        ...batchArgs,
+        batchStartChapter: middleChapter + 1,
+        batchEndChapter,
+        generatedChapters: [...generatedChapters, ...firstHalf],
+      }, generateTextCall);
+      return [...firstHalf, ...secondHalf];
+    }
 
     const textChapters = parseStructuredVolumeChapterText(raw, batchStartChapter, batchChapterCount);
     if (textChapters.length === batchChapterCount) {

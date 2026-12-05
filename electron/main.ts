@@ -17,6 +17,14 @@ const __dirname = path.dirname(__filename);
 // 是否为开发模式
 const isDev = !app.isPackaged;
 
+// Allow isolated portable/test runs to keep their SQLite database outside the
+// normal user profile. Without this, a second app build shares/migrates the
+// user's production database before the sidecar can be tested safely.
+const configuredDataDir = process.env.APP_DATA_DIR?.trim();
+if (configuredDataDir) {
+  app.setPath('userData', path.resolve(configuredDataDir));
+}
+
 let mainWindow: BrowserWindow | null = null;
 let serverPort: number | null = null;
 
@@ -110,7 +118,14 @@ app.on('window-all-closed', () => {
 });
 
 // 应用退出前清理
-app.on('before-quit', async () => {
+let isStopping = false;
+
+app.on('before-quit', (event) => {
+  if (isStopping) return;
+  event.preventDefault();
+  isStopping = true;
   console.log('[Main] 应用即将退出，清理资源...');
-  await stopServer();
+  void stopServer()
+    .catch((error) => console.error('[Main] 应用退出清理失败:', error))
+    .finally(() => app.exit(0));
 });

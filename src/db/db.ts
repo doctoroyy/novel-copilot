@@ -3,7 +3,9 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname = typeof import.meta.url === 'string'
+  ? path.dirname(fileURLToPath(import.meta.url))
+  : process.cwd();
 
 let dbInstance: Database.Database | null = null;
 

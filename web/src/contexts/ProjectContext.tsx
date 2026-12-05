@@ -251,6 +251,20 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // The sidebar uses the project list while the active view uses project
+  // details. Keep their shared fields in sync as generation updates arrive.
+  useEffect(() => {
+    if (!selectedProject) return;
+    setProjects((previous) => previous.map((project) => project.id === selectedProject.id
+      ? {
+          ...project,
+          name: selectedProject.name,
+          state: selectedProject.state,
+          hasOutline: Boolean(selectedProject.outline),
+        }
+      : project));
+  }, [selectedProject]);
+
   const loadProjectIfRouteActive = useCallback(async (targetProjectId: string) => {
     if (!targetProjectId) return false;
     if (routeProjectIdRef.current !== targetProjectId) return false;

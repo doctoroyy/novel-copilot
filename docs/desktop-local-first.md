@@ -101,8 +101,9 @@ pnpm build:web
 # 2. 构建 Electron 主进程 bundle
 pnpm --dir electron build
 
-# 3. 把 web dist 复制到 electron/renderer（若 build 脚本未自动完成）
-# electron/scripts/build.mjs 会处理主进程；renderer 由开发/发布脚本复制
+# 3. electron/scripts/build.mjs 会把 web/dist 同步到 electron/renderer
+#    并构建主进程、sidecar、数据库 schema 与 migrations
+#    若没有先构建 web/dist，electron build 会明确报错
 
 # 4. 出安装包
 pnpm --dir electron dist

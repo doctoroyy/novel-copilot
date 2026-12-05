@@ -68,6 +68,8 @@ export interface AICallOptions {
   phase?: AICallPhase;
   timeoutMs?: number;
   maxRetries?: number;
+  /** Fail fast on truncation so structured-output callers can split the request. */
+  retryOnTruncated?: boolean;
 }
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
@@ -239,7 +241,7 @@ export async function generateText(
 /**
  * Classify error types for retry/fallback decisions
  */
-type ErrorType = 'rate_limit' | 'server_error' | 'timeout' | 'auth_error' | 'invalid_request' | 'truncated' | 'unknown';
+type ErrorType = 'rate_limit' | 'server_error' | 'timeout' | 'auth_error' | 'billing_error' | 'invalid_request' | 'truncated' | 'unknown';
 
 function isTruncatedStopReason(stopReason?: string): boolean {
   if (!stopReason) return false;
@@ -252,6 +254,9 @@ function classifyError(error: Error): ErrorType {
 
   if (message.includes('输出被截断') || message.includes('truncated') || message.includes('stopreason=length')) {
     return 'truncated';
+  }
+  if (message.includes('402') || message.includes('insufficient balance') || message.includes('payment required') || message.includes('billing')) {
+    return 'billing_error';
   }
   if (message.includes('quota') || message.includes('429') || message.includes('rate')) {
     return 'rate_limit';
@@ -329,7 +334,8 @@ export async function generateTextWithRetry(
   config: AIConfig,
   args: Parameters<typeof generateText>[1],
   maxRetries = 3,
-  callOptions?: AICallOptions
+  callOptions?: AICallOptions,
+  invoke: typeof generateText = generateText
 ): Promise<string> {
   let lastError: Error | undefined;
   const requestArgs: Parameters<typeof generateText>[1] = { ...args };
@@ -337,7 +343,7 @@ export async function generateTextWithRetry(
 
   for (let i = 0; i < retryLimit; i++) {
     try {
-      return await generateText(config, requestArgs, callOptions);
+      return await invoke(config, requestArgs, callOptions);
     } catch (error) {
       lastError = error as Error;
       const errorType = classifyError(lastError);
@@ -346,7 +352,7 @@ export async function generateTextWithRetry(
         if (errorType === 'truncated') {
         const cap = getAutoExpandTokenCap(config);
         const nextMaxTokens = getNextExpandedMaxTokens(requestArgs.maxTokens, cap);
-        if (nextMaxTokens !== null) {
+        if (nextMaxTokens !== null && callOptions?.retryOnTruncated !== false) {
           requestArgs.maxTokens = nextMaxTokens;
           console.warn(
             `Detected truncated output, retrying with higher maxTokens=${nextMaxTokens} (cap=${cap})`
@@ -354,6 +360,10 @@ export async function generateTextWithRetry(
           i--; // Do not consume a retry attempt for token expansion
           continue;
         }
+
+        // Repeating a request at the same token cap cannot fix truncation. Let
+        // callers that can split structured output reduce the request instead.
+        throw lastError;
       }
 
       if (!isRetryableError(errorType)) {

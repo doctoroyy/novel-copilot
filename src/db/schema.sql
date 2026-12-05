@@ -322,8 +322,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_messages_session_created ON agent_messages(
 CREATE INDEX IF NOT EXISTS idx_agent_proposals_session_created ON agent_proposals(session_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_agent_proposals_status ON agent_proposals(status, updated_at DESC);
 
--- Story Vault (Phase 1)
- / Story Bible 2.0 structured assets
+-- Story Vault (Phase 1) / Story Bible 2.0 structured assets
 
 CREATE TABLE IF NOT EXISTS story_entities (
   id TEXT PRIMARY KEY,

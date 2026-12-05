@@ -38,7 +38,21 @@ export const BUILTIN_PROVIDER_PRESETS: ProviderPreset[] = [
   { id: 'openai', label: 'OpenAI', protocol: 'openai', defaultBaseUrl: 'https://api.openai.com/v1', color: '#10a37f' },
   { id: 'anthropic', label: 'Anthropic', protocol: 'anthropic', defaultBaseUrl: 'https://api.anthropic.com', color: '#d97757' },
   { id: 'deepseek', label: 'DeepSeek', protocol: 'openai', defaultBaseUrl: 'https://api.deepseek.com/v1', color: '#4d6bfe' },
+  { id: 'ollama', label: 'Ollama', protocol: 'openai', defaultBaseUrl: 'http://localhost:11434/v1', color: '#222222' },
+  { id: 'lmstudio', label: 'LM Studio', protocol: 'openai', defaultBaseUrl: 'http://localhost:1234/v1', color: '#7559e8' },
+  { id: 'vllm', label: 'vLLM', protocol: 'openai', defaultBaseUrl: 'http://localhost:8000/v1', color: '#27864b' },
+  { id: 'localai', label: 'LocalAI', protocol: 'openai', defaultBaseUrl: 'http://localhost:8080/v1', color: '#3976d2' },
 ];
+
+export const LOCAL_PROVIDER_IDS = new Set(['ollama', 'lmstudio', 'vllm', 'localai']);
+
+export function isLocalProvider(provider?: string): boolean {
+  return LOCAL_PROVIDER_IDS.has(normalizeProvider(provider));
+}
+
+export function getEffectiveApiKey(provider: string, apiKey?: string): string {
+  return apiKey?.trim() || (isLocalProvider(provider) ? 'ollama' : '');
+}
 
 export const PROVIDER_MODELS: Record<string, string[]> = {
   openai: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'o1', 'o1-mini'],
@@ -55,6 +69,10 @@ export const PROVIDER_MODELS: Record<string, string[]> = {
   siliconflow: ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen2.5-72B-Instruct'],
   mistral: ['mistral-large-latest', 'mistral-small-latest'],
   fireworks: ['accounts/fireworks/models/llama-v3p1-8b-instruct'],
+  ollama: ['qwen3', 'llama3.2', 'deepseek-r1'],
+  lmstudio: [],
+  vllm: [],
+  localai: [],
   custom: [],
 };
 
@@ -260,10 +278,11 @@ export function AIConfigProvider({ children }: { children: ReactNode }) {
 
   // Test current or modified connection
   const testConnection = useCallback(async (configOverride?: Partial<AIConfig>) => {
+    const provider = configOverride?.provider || config.provider;
     const testConfig = {
-      provider: configOverride?.provider || config.provider,
+      provider,
       model: configOverride?.model || config.model,
-      apiKey: configOverride?.apiKey || config.apiKey,
+      apiKey: getEffectiveApiKey(provider, configOverride?.apiKey ?? config.apiKey),
       baseUrl: configOverride?.baseUrl || config.baseUrl,
     };
     return await apiTestConnection(testConfig);
@@ -303,12 +322,12 @@ export function getAIConfigHeaders(_config?: AIConfig): Record<string, string> {
     } catch (e) { /* ignore */ }
   }
 
-  if (!target || !target.apiKey) return {};
+  if (!target || (!target.apiKey && !isLocalProvider(target.provider))) return {};
 
   return {
     'X-AI-Provider': target.provider || '',
     'X-AI-Model': target.model || '',
-    'X-AI-Key': target.apiKey || '',
+    'X-AI-Key': getEffectiveApiKey(target.provider, target.apiKey),
     'X-AI-BaseUrl': target.baseUrl || '',
   };
 }

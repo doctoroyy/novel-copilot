@@ -94,7 +94,19 @@ async function main() {
     }
   }
 
-  console.log('✅ 构建完成: electron/dist/');
+  // electron-builder packages electron/renderer, and the production sidecar
+  // serves that directory. Keep it in sync with the web build so the packaged
+  // app does not open to a blank page when renderer/ is absent or stale.
+  const webDistDir = path.join(rootDir, 'web', 'dist');
+  const rendererDir = path.join(electronDir, 'renderer');
+  const rendererIndex = path.join(webDistDir, 'index.html');
+  if (!fs.existsSync(rendererIndex)) {
+    throw new Error(`前端产物不存在: ${rendererIndex}，请先运行 pnpm build:web`);
+  }
+  fs.rmSync(rendererDir, { recursive: true, force: true });
+  fs.cpSync(webDistDir, rendererDir, { recursive: true });
+
+  console.log('✅ 构建完成: electron/dist/ 和 electron/renderer/');
 }
 
 main().catch((error) => {
