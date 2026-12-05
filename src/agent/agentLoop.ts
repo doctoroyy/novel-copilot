@@ -1,4 +1,5 @@
 import type { AgentRuntimeAdapter, AgentMessage, AgentMessageContent, AdapterUsage } from './adapters/types.js';
+import type { AgentRunObserver } from '../services/agentObservability.js';
 import { AgentTools } from './tools.js';
 
 export interface ToolExecutor {
@@ -12,12 +13,16 @@ export interface AgentLoopOptions {
   maxIterations?: number;
   /** 首轮用户任务消息；缺省时使用通用章节写作指令 */
   initialUserMessage?: string;
+  /** 可选观测器：自动记录每轮 LLM 调用与工具调用 Span */
+  observer?: AgentRunObserver;
 }
 
 export interface AgentRunResult {
   proposal?: any;
   messages: AgentMessage[];
   usage: AdapterUsage;
+  turns: number;
+  toolCallsCount: number;
   status: 'completed' | 'max_iterations_reached' | 'error';
   error?: string;
 }
@@ -29,6 +34,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentRunR
     executor,
     maxIterations = 15,
     initialUserMessage = '请根据当前任务上下文创作本章。先按需读取资料，完成后调用 submit_proposal 提交提案。',
+    observer,
   } = options;
 
   const messages: AgentMessage[] = [
@@ -39,24 +45,45 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentRunR
   ];
   let iterations = 0;
   let emptyToolTurns = 0;
+  let toolCallsCount = 0;
 
   const totalUsage: AdapterUsage = {
     inputTokens: 0,
     outputTokens: 0,
     cacheHitTokens: 0,
+    cacheCreationTokens: 0,
   };
 
   while (iterations < maxIterations) {
     iterations++;
+    const turnStartedAt = Date.now();
 
     try {
       const response = await adapter.chat(systemPrompt, messages, AgentTools);
+      const turnDurationMs = Date.now() - turnStartedAt;
 
       totalUsage.inputTokens += response.usage.inputTokens;
       totalUsage.outputTokens += response.usage.outputTokens;
       if (response.usage.cacheHitTokens) {
         totalUsage.cacheHitTokens = (totalUsage.cacheHitTokens || 0) + response.usage.cacheHitTokens;
       }
+      if (response.usage.cacheCreationTokens) {
+        totalUsage.cacheCreationTokens = (totalUsage.cacheCreationTokens || 0) + response.usage.cacheCreationTokens;
+      }
+
+      observer?.recordSpan({
+        spanType: 'llm_turn',
+        name: `turn_${iterations}`,
+        status: 'ok',
+        inputTokens: response.usage.inputTokens,
+        outputTokens: response.usage.outputTokens,
+        cacheReadTokens: response.usage.cacheHitTokens || 0,
+        cacheCreationTokens: response.usage.cacheCreationTokens || 0,
+        durationMs: turnDurationMs,
+        outputPreview: response.toolCalls?.length
+          ? `tool_calls: ${response.toolCalls.map((t) => t.name).join(', ')}`
+          : response.message.content,
+      });
 
       messages.push(response.message);
 
@@ -68,6 +95,8 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentRunR
             error: 'Agent 连续多轮未调用工具，已中止以避免空转。',
             messages,
             usage: totalUsage,
+            turns: iterations,
+            toolCallsCount,
           };
         }
         messages.push({
@@ -82,8 +111,22 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentRunR
       let proposalData: any = null;
 
       for (const tc of response.toolCalls) {
+        toolCallsCount += 1;
+        const toolStartedAt = Date.now();
+
         if (tc.name === 'submit_proposal') {
           proposalData = tc.arguments;
+          observer?.recordSpan({
+            spanType: 'tool_call',
+            name: tc.name,
+            status: 'ok',
+            durationMs: Date.now() - toolStartedAt,
+            inputPreview: {
+              sceneCount: Array.isArray(tc.arguments?.scene_plan) ? tc.arguments.scene_plan.length : 0,
+              chapterChars: typeof tc.arguments?.chapter_text === 'string' ? tc.arguments.chapter_text.length : 0,
+            },
+            outputPreview: 'Proposal submitted',
+          });
           toolResults.push({
             type: 'tool_result',
             tool_use_id: tc.id,
@@ -94,17 +137,35 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentRunR
 
         try {
           const result = await executor(tc.name, tc.arguments);
+          const serialized = typeof result === 'string' ? result : JSON.stringify(result);
+          observer?.recordSpan({
+            spanType: 'tool_call',
+            name: tc.name,
+            status: 'ok',
+            durationMs: Date.now() - toolStartedAt,
+            inputPreview: tc.arguments,
+            outputPreview: serialized,
+          });
           toolResults.push({
             type: 'tool_result',
             tool_use_id: tc.id,
-            content: typeof result === 'string' ? result : JSON.stringify(result),
+            content: serialized,
           });
         } catch (err: any) {
+          const errMsg = err.message || String(err);
+          observer?.recordSpan({
+            spanType: 'tool_call',
+            name: tc.name,
+            status: 'error',
+            durationMs: Date.now() - toolStartedAt,
+            inputPreview: tc.arguments,
+            errorMessage: errMsg,
+          });
           toolResults.push({
             type: 'tool_result',
             tool_use_id: tc.id,
             is_error: true,
-            content: err.message || String(err),
+            content: errMsg,
           });
         }
       }
@@ -121,14 +182,26 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentRunR
           proposal: proposalData,
           messages,
           usage: totalUsage,
+          turns: iterations,
+          toolCallsCount,
         };
       }
     } catch (error: any) {
+      const errMsg = error.message || String(error);
+      observer?.recordSpan({
+        spanType: 'llm_turn',
+        name: `turn_${iterations}`,
+        status: 'error',
+        durationMs: Date.now() - turnStartedAt,
+        errorMessage: errMsg,
+      });
       return {
         status: 'error',
-        error: error.message || String(error),
+        error: errMsg,
         messages,
         usage: totalUsage,
+        turns: iterations,
+        toolCallsCount,
       };
     }
   }
@@ -137,5 +210,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentRunR
     status: 'max_iterations_reached',
     messages,
     usage: totalUsage,
+    turns: iterations,
+    toolCallsCount,
   };
 }

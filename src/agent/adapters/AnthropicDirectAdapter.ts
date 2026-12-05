@@ -83,11 +83,15 @@ export class AnthropicDirectAdapter implements AgentRuntimeAdapter {
       }
     });
 
-    // Create system prompt block. We don't cache this if we cache the tools, 
-    // or we could cache this if tools are empty.
-    const system = anthropicTools.length > 0 
-      ? systemPrompt 
-      : [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } } as any];
+    // Cache the static system prompt block in addition to the tool definitions
+    // so multi-turn agent loops achieve >90% prompt cache hit rate.
+    const system = [
+      {
+        type: 'text',
+        text: systemPrompt,
+        cache_control: { type: 'ephemeral' },
+      } as any,
+    ];
 
     const response = await this.client.messages.create({
       model: this.model,
@@ -133,6 +137,7 @@ export class AnthropicDirectAdapter implements AgentRuntimeAdapter {
         inputTokens: response.usage.input_tokens,
         outputTokens: response.usage.output_tokens,
         cacheHitTokens: (response.usage as any).cache_read_input_tokens || 0,
+        cacheCreationTokens: (response.usage as any).cache_creation_input_tokens || 0,
       }
     };
   }

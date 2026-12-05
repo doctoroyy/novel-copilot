@@ -35,7 +35,9 @@ test('AnthropicDirectAdapter correctly formats system prompt and tools for cachi
   assert.strictEqual(mockCreate.mock.calls.length, 1);
   const callArgs = (mockCreate.mock.calls[0].arguments as any[])[0] as any;
 
-  assert.strictEqual(callArgs.system, 'You are an AI.');
+  assert.deepEqual(callArgs.system, [
+    { type: 'text', text: 'You are an AI.', cache_control: { type: 'ephemeral' } },
+  ]);
   assert.strictEqual(callArgs.messages.length, 1);
   assert.strictEqual(callArgs.messages[0].role, 'user');
   assert.strictEqual(callArgs.messages[0].content, 'Hi');

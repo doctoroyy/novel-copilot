@@ -35,7 +35,8 @@ export interface ToolCallResult {
 export interface AdapterUsage {
   inputTokens: number;
   outputTokens: number;
-  cacheHitTokens?: number; // Specifically for Anthropic Prompt Caching
+  cacheHitTokens?: number; // Specifically for Anthropic/OpenAI Prompt Caching
+  cacheCreationTokens?: number;
 }
 
 export interface AdapterResponse {

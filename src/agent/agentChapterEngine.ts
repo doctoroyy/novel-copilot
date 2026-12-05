@@ -8,12 +8,11 @@ import { buildContextPackage, serializeContextPackage, type ContextPackage } fro
 import { runAgentLoop } from './agentLoop.js';
 import { importProposal } from './proposalImporter.js';
 import { AGENT_SYSTEM_PROMPT } from './systemPrompt.js';
-import { AnthropicDirectAdapter } from './adapters/AnthropicDirectAdapter.js';
-import { OpenAIDirectAdapter } from './adapters/OpenAIDirectAdapter.js';
-import type { AgentRuntimeAdapter } from './adapters/types.js';
+import { createAgentRuntimeAdapter } from './runtimeFactory.js';
 import { ToolExecutor } from './toolExecutor.js';
 import type { ToolContext } from './tools.js';
 import { startLedgerJob } from '../services/aiJobLedger.js';
+import { startAgentRun } from '../services/agentObservability.js';
 
 import type {
   EnhancedWriteChapterParams,
@@ -58,21 +57,8 @@ export async function writeChapterWithAgent(
     skipStateUpdate = false,
   } = params;
 
-  // 1. 初始化 Adapter
-  let adapter: AgentRuntimeAdapter;
-  if (aiConfig.provider === 'anthropic' || aiConfig.provider === 'anthropic_direct') {
-    adapter = new AnthropicDirectAdapter({
-      model: aiConfig.model,
-      apiKey: aiConfig.apiKey,
-      baseUrl: aiConfig.baseUrl,
-    });
-  } else {
-    adapter = new OpenAIDirectAdapter({
-      model: aiConfig.model,
-      apiKey: aiConfig.apiKey,
-      baseUrl: aiConfig.baseUrl,
-    });
-  }
+  // 1. 初始化统一精简 Runtime Adapter
+  const { runtime, adapter } = createAgentRuntimeAdapter(aiConfig);
 
   // 2. 生成叙事指导
   params.onProgress?.('正在设计叙事节奏...', 'planning');
@@ -127,6 +113,36 @@ export async function writeChapterWithAgent(
   const fullSystemPrompt = `${AGENT_SYSTEM_PROMPT}\n\n${serializedContext}`;
   const contextBuildDurationMs = Date.now() - contextBuildStartedAt;
 
+  // 启动全链路观测 Run
+  const observer = startAgentRun({
+    projectId: params.projectId,
+    chapterIndex,
+    taskType: 'chapter_draft',
+    runtime,
+    provider: aiConfig.provider,
+    model: aiConfig.model,
+    contextPackageId: contextPkg.id,
+    promptHash: contextPkg.promptHash,
+    metadata: {
+      totalChapters,
+      minChapterWords: params.minChapterWords,
+      contextEstimatedTokens: contextPkg.tokenBudget.estimatedTokens,
+    },
+    db: dbForContext,
+  });
+
+  observer.recordSpan({
+    spanType: 'context_build',
+    name: 'build_context_package',
+    status: 'ok',
+    durationMs: contextBuildDurationMs,
+    outputPreview: {
+      promptHash: contextPkg.promptHash,
+      selectedItems: contextPkg.selectedItems.length,
+      estimatedTokens: contextPkg.tokenBudget.estimatedTokens,
+    },
+  });
+
   // 4. 构建 Tool Executor
   const toolContext: ToolContext = {
     bible,
@@ -147,7 +163,7 @@ export async function writeChapterWithAgent(
   };
   const executor = new ToolExecutor(toolContext, aiConfig, { tracer, phase: 'other' });
 
-  // 5. 启动 Agent Loop (包裹 ledger 记录)
+  // 5. 启动 Agent Loop (包裹 ledger + observability 记录)
   params.onProgress?.('Agent 开始创作 (Native Loop)...', 'generating');
   const agentStartedAt = Date.now();
 
@@ -178,6 +194,7 @@ export async function writeChapterWithAgent(
         return executor.execute({ tool: name, args: args || {} });
       },
       maxIterations: params.agentMaxTurns || 10,
+      observer,
       initialUserMessage: [
         `请创作第 ${chapterIndex} 章（共 ${totalChapters} 章）。`,
         goalBits,
@@ -186,10 +203,16 @@ export async function writeChapterWithAgent(
       ].filter(Boolean).join('\n'),
     });
   } catch (e) {
+    const errMsg = (e as Error).message;
     ledger.finish({
       status: 'failed',
-      error: (e as Error).message,
+      error: errMsg,
       durationMs: Date.now() - agentStartedAt,
+    });
+    observer.finish({
+      status: 'failed',
+      durationMs: Date.now() - startedAt,
+      errorMessage: errMsg,
     });
     throw e;
   }
@@ -198,30 +221,100 @@ export async function writeChapterWithAgent(
   ledger.finish({
     inputTokens: loopResult.usage.inputTokens,
     outputTokens: loopResult.usage.outputTokens,
+    cacheReadTokens: loopResult.usage.cacheHitTokens || 0,
+    cacheCreationTokens: loopResult.usage.cacheCreationTokens || 0,
     durationMs: agentDurationMs,
-    agentTurns: loopResult.messages.length,
+    agentTurns: loopResult.turns,
     status: loopResult.status === 'error' ? 'failed' : 'completed',
     error: loopResult.status === 'error' ? loopResult.error : undefined,
   });
 
   if (loopResult.status === 'error') {
+    observer.finish({
+      status: 'failed',
+      turns: loopResult.turns,
+      toolCallsCount: loopResult.toolCallsCount,
+      inputTokens: loopResult.usage.inputTokens,
+      outputTokens: loopResult.usage.outputTokens,
+      cacheReadTokens: loopResult.usage.cacheHitTokens || 0,
+      cacheCreationTokens: loopResult.usage.cacheCreationTokens || 0,
+      durationMs: Date.now() - startedAt,
+      errorMessage: loopResult.error,
+    });
     throw new Error(`Agent execution failed: ${loopResult.error}`);
   }
 
   if (loopResult.status === 'max_iterations_reached' || !loopResult.proposal) {
-    throw new Error(`Agent 未能在规定轮数内调用 submit_proposal 提交草稿。`);
+    const errMsg = 'Agent 未能在规定轮数内调用 submit_proposal 提交草稿。';
+    observer.finish({
+      status: 'max_iterations',
+      turns: loopResult.turns,
+      toolCallsCount: loopResult.toolCallsCount,
+      inputTokens: loopResult.usage.inputTokens,
+      outputTokens: loopResult.usage.outputTokens,
+      cacheReadTokens: loopResult.usage.cacheHitTokens || 0,
+      cacheCreationTokens: loopResult.usage.cacheCreationTokens || 0,
+      durationMs: Date.now() - startedAt,
+      errorMessage: errMsg,
+    });
+    throw new Error(errMsg);
   }
 
   // 6. 解析提案
+  const importStartedAt = Date.now();
   const importRes = importProposal(loopResult.proposal);
+  observer.recordSpan({
+    spanType: 'proposal_import',
+    name: 'import_chapter_proposal',
+    status: importRes.success ? 'ok' : 'error',
+    durationMs: Date.now() - importStartedAt,
+    outputPreview: importRes.success
+      ? { chars: importRes.data?.chapter_text?.length || 0 }
+      : undefined,
+    errorMessage: importRes.success ? undefined : importRes.error,
+  });
   if (!importRes.success || !importRes.data) {
+    observer.finish({
+      status: 'failed',
+      turns: loopResult.turns,
+      toolCallsCount: loopResult.toolCallsCount,
+      inputTokens: loopResult.usage.inputTokens,
+      outputTokens: loopResult.usage.outputTokens,
+      cacheReadTokens: loopResult.usage.cacheHitTokens || 0,
+      cacheCreationTokens: loopResult.usage.cacheCreationTokens || 0,
+      durationMs: Date.now() - startedAt,
+      errorMessage: `提案格式解析失败: ${importRes.error}`,
+    });
     throw new Error(`提案格式解析失败: ${importRes.error}`);
   }
 
   const chapterText = importRes.data.chapter_text;
   if (!chapterText || chapterText.length < 50) {
+    observer.finish({
+      status: 'failed',
+      turns: loopResult.turns,
+      toolCallsCount: loopResult.toolCallsCount,
+      inputTokens: loopResult.usage.inputTokens,
+      outputTokens: loopResult.usage.outputTokens,
+      cacheReadTokens: loopResult.usage.cacheHitTokens || 0,
+      cacheCreationTokens: loopResult.usage.cacheCreationTokens || 0,
+      durationMs: Date.now() - startedAt,
+      errorMessage: 'Agent 生成的正文过短',
+    });
     throw new Error(`Agent 生成的正文过短`);
   }
+
+  observer.finish({
+    status: 'completed',
+    turns: loopResult.turns,
+    toolCallsCount: loopResult.toolCallsCount,
+    inputTokens: loopResult.usage.inputTokens,
+    outputTokens: loopResult.usage.outputTokens,
+    cacheReadTokens: loopResult.usage.cacheHitTokens || 0,
+    cacheCreationTokens: loopResult.usage.cacheCreationTokens || 0,
+    durationMs: Date.now() - startedAt,
+    metadata: { chapterChars: chapterText.length },
+  });
 
   console.log(`[NativeAgent] 第${chapterIndex}章生成完成, 耗时${(agentDurationMs / 1000).toFixed(1)}s, ${loopResult.messages.length}轮交互。`);
 
