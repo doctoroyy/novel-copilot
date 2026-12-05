@@ -22,6 +22,7 @@ const CharactersPage = lazyWithRecovery('CharactersPage', () => import('./pages/
 const QualityPage = lazyWithRecovery('QualityPage', () => import('./pages/project/QualityPage'));
 const StoryVaultPage = lazyWithRecovery('StoryVaultPage', () => import('./pages/project/StoryVaultPage'));
 const BlueprintPage = lazyWithRecovery('BlueprintPage', () => import('./pages/project/BlueprintPage'));
+const ObservabilityPage = lazyWithRecovery('ObservabilityPage', () => import('./pages/project/ObservabilityPage'));
 // 纯 Local-First 桌面端：云端 Admin / Credit 与 Anime 模块已移除
 
 function RouteLoadingFallback() {
@@ -61,6 +62,7 @@ export default function App() {
                         <Route path="project/:projectId/chapters" element={<ChaptersPage />} />
                         <Route path="project/:projectId/characters" element={<CharactersPage />} />
                         <Route path="project/:projectId/quality" element={<QualityPage />} />
+                        <Route path="project/:projectId/observability" element={<ObservabilityPage />} />
                       </Route>
                       <Route path="*" element={<Navigate to="/" replace />} />
                     </Routes>

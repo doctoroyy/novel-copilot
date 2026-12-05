@@ -284,6 +284,25 @@ async function main() {
     }
     log(`License ok: tier=${licGetJson.license.tier}, status=${licGetJson.license.status}`);
 
+    // M2 + M3: Observability & Eval Harness
+    const evalTriggerRes = await fetch(`${BASE}/api/observability/evals/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'offline', label: 'smoke-eval' }),
+    });
+    const evalTriggerJson = await evalTriggerRes.json();
+    if (!evalTriggerRes.ok || !evalTriggerJson.success || evalTriggerJson.report?.passedCases < 5) {
+      throw new Error(`eval harness 异常: ${JSON.stringify(evalTriggerJson).slice(0, 400)}`);
+    }
+    log(`Eval Harness ok: ${evalTriggerJson.report.passedCases}/${evalTriggerJson.report.totalCases} passed, avgScore=${evalTriggerJson.report.avgScore}`);
+
+    const obsSumRes = await fetch(`${BASE}/api/observability/summary`);
+    const obsSumJson = await obsSumRes.json();
+    if (!obsSumRes.ok || !obsSumJson.success || obsSumJson.summary?.totalRuns < 5) {
+      throw new Error(`observability summary 异常: ${JSON.stringify(obsSumJson).slice(0, 400)}`);
+    }
+    log(`Observability ok: runs=${obsSumJson.summary.totalRuns}, successRate=${obsSumJson.summary.successRate}, cacheHit=${obsSumJson.summary.avgCacheHitRate}`);
+
     const delRes = await fetch(`${BASE}/api/projects/${created.project.id}`, {
       method: 'DELETE',
     });
