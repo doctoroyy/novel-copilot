@@ -15,13 +15,40 @@ import {
   upsertBlueprint,
 } from '../services/chapterBlueprintService.js';
 import {
+  computeCacheHitRate,
   getAgentRunDetail,
   getObservabilitySummary,
   listAgentRuns,
+  startAgentRun,
 } from '../services/agentObservability.js';
 import { listEvalRuns } from '../evaluation/evalHarness.js';
+import {
+  getLatestSelfRepairMap,
+  listChapterRevisions,
+  saveChapterRevision,
+} from '../services/chapterRevisionService.js';
+import {
+  createDecision,
+  dismissDecision,
+  getBlockingDecision,
+  listDecisions,
+  proposePlotForkDecision,
+  resolveDecision,
+  type DecisionOption,
+} from '../services/agentDecisionService.js';
+import { evaluateNovelHeuristics } from '../evaluation/generationQuality.js';
+import { getAIConfigFromRegistry } from '../services/aiClient.js';
+import { estimateCost } from '../services/aiJobLedger.js';
+import { buildContextPackage, serializeContextPackage } from '../agent/contextBuilder.js';
+import { AGENT_SYSTEM_PROMPT } from '../agent/systemPrompt.js';
+import { createAgentRuntimeAdapter } from '../agent/runtimeFactory.js';
+import { ToolExecutor } from '../agent/toolExecutor.js';
+import { runAgentLoop } from '../agent/agentLoop.js';
+import { importProposal } from '../agent/proposalImporter.js';
 
 export const pipelineRoutes = new Hono<{ Bindings: Env }>();
+
+const QC_AUTO_GATE_THRESHOLD = 82;
 
 export type PipelineStage = 'blueprint' | 'drafting' | 'qc' | 'review' | 'committed';
 
@@ -32,7 +59,11 @@ export interface PipelineChapterCard {
   stage: PipelineStage;
   wordCount: number;
   qcScore?: number;
+  beforeQcScore?: number;
   passedQc?: boolean;
+  selfRepaired?: boolean;
+  diffBlocksCount?: number;
+  revisionId?: string;
   sceneBeatsCount: number;
   estimatedCost: number;
   cacheHitRate: number;
@@ -45,7 +76,7 @@ export interface PipelineChapterCard {
 
 export interface ChiefEditorDecision {
   id: string;
-  kind: 'chapter_approval' | 'qc_repair' | 'vault_extract';
+  kind: 'plot_fork' | 'chapter_approval' | 'qc_repair' | 'vault_extract';
   chapterIndex?: number;
   title: string;
   summary: string;
@@ -53,6 +84,13 @@ export interface ChiefEditorDecision {
   severity: 'red' | 'jade' | 'amber';
   meta: string;
   proposalId?: string;
+  decisionId?: string;
+  blocking?: boolean;
+  options?: DecisionOption[];
+  hasDiff?: boolean;
+  beforeQcScore?: number;
+  afterQcScore?: number;
+  diffBlocksCount?: number;
 }
 
 function extractChapterTitle(content: string, chapterIndex: number, fallback?: string): string {
@@ -193,8 +231,34 @@ pipelineRoutes.get('/:projectId/board', async (c) => {
     }
   }
 
+  const selfRepairMap = getLatestSelfRepairMap(pid, db);
+  const pendingForkDecisions = listDecisions(pid, { status: 'pending', limit: 12 }, db);
+  const blockingDecision = getBlockingDecision(pid, undefined, db);
+
   const cards: PipelineChapterCard[] = [];
   const decisions: ChiefEditorDecision[] = [];
+
+  for (const dec of pendingForkDecisions) {
+    decisions.push({
+      id: dec.id,
+      decisionId: dec.id,
+      kind: 'plot_fork',
+      chapterIndex: dec.chapterIndex ?? undefined,
+      title: dec.title,
+      summary: dec.summary,
+      badge: dec.blocking && dec.chapterIndex
+        ? `阻塞 CH.${String(dec.chapterIndex).padStart(3, '0')}`
+        : dec.blocking
+        ? '阻塞流水线'
+        : '待拍板分叉',
+      severity: dec.blocking ? 'red' : 'amber',
+      meta: dec.chapterIndex
+        ? `第 ${dec.chapterIndex} 章剧情分叉 · 拍板后立即注入蓝图并解阻`
+        : '全书剧情方向拍板',
+      blocking: dec.blocking,
+      options: dec.options,
+    });
+  }
 
   const sortedIndices = Array.from(indicesSet).sort((a, b) => b - a);
   const highestWritten = chapterRows.length > 0 ? chapterRows[chapterRows.length - 1].chapter_index : 0;
@@ -205,6 +269,7 @@ pipelineRoutes.get('/:projectId/board', async (c) => {
     const ol = outlineMap.get(idx);
     const qc = qcMap.get(idx);
     const run = latestRunByChapter.get(idx);
+    const repair = selfRepairMap.get(idx);
 
     const isActivelyDrafting =
       Boolean(activeTask && activeTask.task_type === 'chapters' && (activeTask.current_progress || activeTask.start_chapter) === idx) ||
@@ -220,7 +285,7 @@ pipelineRoutes.get('/:projectId/board', async (c) => {
       if (bp?.status === 'committed') {
         stage = 'committed';
         statusLabel = qc ? `${qc.score} 分` : '已定稿';
-      } else if (qc && (!qc.passed || qc.score < 78)) {
+      } else if (qc && (!qc.passed || qc.score < QC_AUTO_GATE_THRESHOLD)) {
         stage = 'qc';
         statusLabel = `质检 ${qc.score} 分 · 需修补`;
       } else if (!bp && idx < highestWritten - 1) {
@@ -229,7 +294,11 @@ pipelineRoutes.get('/:projectId/board', async (c) => {
         statusLabel = qc ? `${qc.score} 分` : '已定稿';
       } else {
         stage = 'review';
-        statusLabel = qc ? `质检 ${qc.score} 分` : '待总编验收';
+        statusLabel = repair?.beforeScore !== null && repair?.beforeScore !== undefined && qc
+          ? `${repair.beforeScore} → ${qc.score} 分`
+          : qc
+          ? `质检 ${qc.score} 分`
+          : '待总编验收';
       }
     } else {
       stage = 'blueprint';
@@ -249,7 +318,11 @@ pipelineRoutes.get('/:projectId/board', async (c) => {
       stage,
       wordCount: ch ? countWords(ch.content) : 0,
       qcScore: qc?.score,
+      beforeQcScore: repair?.beforeScore ?? undefined,
       passedQc: qc?.passed,
+      selfRepaired: Boolean(repair),
+      diffBlocksCount: repair?.diffBlocksCount,
+      revisionId: repair?.revisionId,
       sceneBeatsCount: bp?.sceneBeats?.length || 0,
       estimatedCost: run?.estimatedCost || 0,
       cacheHitRate: run?.cacheHitRate || 0,
@@ -261,27 +334,43 @@ pipelineRoutes.get('/:projectId/board', async (c) => {
     };
     cards.push(card);
 
-    if (stage === 'review' && decisions.length < 4) {
+    if (stage === 'review' && decisions.length < 10) {
+      const hasRepairDiff = Boolean(repair && repair.diffBlocksCount > 0);
+      const scoreBadge = repair?.beforeScore != null && qc
+        ? `${repair.beforeScore} → ${qc.score} 分`
+        : qc
+        ? `质检 ${qc.score} 分`
+        : '待总编验收';
+
       decisions.push({
         id: `review-ch-${idx}`,
         kind: 'chapter_approval',
         chapterIndex: idx,
-        title: `第 ${idx} 章《${title}》等待终审放行`,
-        summary: `正文 ${card.wordCount} 字${qc ? `，质检 ${qc.score}/100` : ''}。审阅正文与上下文后可一键批准定稿或批注打回重修。`,
-        badge: qc ? `质检 ${qc.score} 分` : '待总编验收',
+        title: hasRepairDiff
+          ? `第 ${idx} 章《${title}》自愈修补完成（${repair!.diffBlocksCount} 处变更）`
+          : `第 ${idx} 章《${title}》等待终审放行`,
+        summary: hasRepairDiff
+          ? `Agent 自动触发 1 轮自愈修补并完成门禁复评，审阅 Diff 后即可一键批准定稿。`
+          : `正文 ${card.wordCount} 字${qc ? `，质检 ${qc.score}/100` : ''}。审阅正文与上下文后可一键批准定稿或批注打回重修。`,
+        badge: scoreBadge,
         severity: 'jade',
         meta: `${card.wordCount} 字${run ? ` · 缓存 ${Math.round(run.cacheHitRate * 100)}% · $${run.estimatedCost.toFixed(4)}` : ''}`,
+        hasDiff: hasRepairDiff,
+        beforeQcScore: repair?.beforeScore ?? undefined,
+        afterQcScore: qc?.score ?? repair?.afterScore ?? undefined,
+        diffBlocksCount: repair?.diffBlocksCount,
       });
-    } else if (stage === 'qc' && decisions.length < 4) {
+    } else if (stage === 'qc' && decisions.length < 10) {
       decisions.push({
         id: `qc-ch-${idx}`,
         kind: 'qc_repair',
         chapterIndex: idx,
         title: `第 ${idx} 章《${title}》质检偏低（${qc?.score ?? 0} 分）`,
-        summary: '低于自动放行阈值，建议点开终审抽屉查看质检问题并下发 Agent 自动修补。',
+        summary: '低于 82 分自动放行阈值，建议点开终审抽屉查看质检问题并触发 1 轮 AI 自愈修补。',
         badge: '需质检修补',
         severity: 'red',
         meta: `${card.wordCount} 字 · 自动门禁拦截`,
+        hasDiff: Boolean(repair && repair.diffBlocksCount > 0),
       });
     }
   }
@@ -335,6 +424,7 @@ pipelineRoutes.get('/:projectId/board', async (c) => {
       nextChapterIndex: nextIdx,
       minChapterWords: Number(state?.min_chapter_words) || 2500,
       activeTask: activeTask || null,
+      blockingDecision: blockingDecision || null,
       lanes,
       decisions,
       telemetry: {
@@ -392,6 +482,28 @@ pipelineRoutes.get('/:projectId/chapters/:chapterIndex/inspect', async (c) => {
   const runs = listAgentRuns({ projectId: project.id, limit: 50, db });
   const matchedRun = runs.find((r) => r.chapterIndex === chapterIndex);
   const runDetail = matchedRun ? getAgentRunDetail(matchedRun.id, db) : null;
+  const revisions = listChapterRevisions(project.id, chapterIndex, db);
+
+  if (!qc && chapter?.content) {
+    const stateRow = db
+      .prepare('SELECT min_chapter_words FROM states WHERE project_id = ?')
+      .get(project.id) as { min_chapter_words?: number } | undefined;
+    const preview = evaluateNovelHeuristics({
+      chapterText: chapter.content,
+      minChapterWords: Number(stateRow?.min_chapter_words) || 1200,
+      chapterGoal: blueprint?.goal?.primary,
+    });
+    qc = {
+      score: Math.round(preview.overallScore),
+      passed: preview.gateFailures.length === 0 && preview.overallScore >= QC_AUTO_GATE_THRESHOLD,
+      details: {
+        isPreview: true,
+        heuristicDimensions: preview.dimensions,
+        gateFailures: preview.gateFailures,
+        issues: preview.issues.map((msg) => ({ type: 'style', severity: 'major', description: msg })),
+      },
+    };
+  }
 
   return c.json({
     success: true,
@@ -403,6 +515,7 @@ pipelineRoutes.get('/:projectId/chapters/:chapterIndex/inspect', async (c) => {
       wordCount: chapter ? countWords(chapter.content) : 0,
       blueprint: blueprint || null,
       qc,
+      revisions,
       run: runDetail?.run || null,
       spans: runDetail?.spans || [],
       contextPackage: runDetail?.contextPackage || null,
@@ -481,4 +594,501 @@ pipelineRoutes.post('/:projectId/chapters/:chapterIndex/reject', async (c) => {
   });
 
   return c.json({ success: true, blueprint: updated });
+});
+
+/**
+ * 解析总编自然语言指令：
+ * - 剧情分叉推演指令（生成 agent_decisions）
+ * - 大纲/卷纲生成指令
+ * - 定向章节重修或推进 N 章 + 自动把导演要求写入目标章节蓝图 authorNotes
+ */
+pipelineRoutes.post('/:projectId/dispatch', async (c) => {
+  const db = c.env.DB;
+  const projectId = c.req.param('projectId');
+  const userId = ((c as any).get('userId') as string | undefined) || 'local-user';
+  const body = await c.req.json().catch(() => ({}));
+  const instruction = typeof body.instruction === 'string' ? body.instruction.trim() : '';
+
+  const project = db
+    .prepare('SELECT id, name FROM projects WHERE (id = ? OR name = ?) AND deleted_at IS NULL LIMIT 1')
+    .get(projectId, projectId) as { id: string; name: string } | undefined;
+  if (!project) {
+    return c.json({ success: false, error: 'Project not found' }, 404);
+  }
+
+  const state = db
+    .prepare('SELECT next_chapter_index, total_chapters FROM states WHERE project_id = ?')
+    .get(project.id) as { next_chapter_index?: number; total_chapters?: number } | undefined;
+  const nextIdx = Math.max(1, Number(state?.next_chapter_index) || 1);
+
+  // 1. 剧情分叉推演指令
+  if (/分叉|推演|抉择|fork/i.test(instruction)) {
+    const chMatch = instruction.match(/第\s*(\d+)\s*章/);
+    const targetChapter = chMatch ? Math.max(1, Number(chMatch[1])) : nextIdx;
+    const aiConfig = await getAIConfigFromRegistry(db, 'generate_chapter').catch(() => null);
+    const decision = await proposePlotForkDecision({
+      projectId: project.id,
+      chapterIndex: targetChapter,
+      prompt: instruction,
+      aiConfig,
+      db,
+    });
+    return c.json({
+      success: true,
+      action: 'propose_fork',
+      targetChapter,
+      decision,
+      message: `已为第 ${targetChapter} 章生成剧情分叉方案，请总编拍板。`,
+    });
+  }
+
+  // 2. 大纲 / 卷纲指令
+  if (/大纲|卷纲|outline/i.test(instruction)) {
+    return c.json({
+      success: true,
+      action: 'outline',
+      customPrompt: instruction,
+      message: '已识别为大纲/卷纲规划任务。',
+    });
+  }
+
+  // 3. 章节起草 / 重修 + 自然语言导演指令写入蓝图
+  const isRegenerate = /重修|重写|返工|修改/i.test(instruction);
+  const explicitChapterMatch = instruction.match(/第\s*(\d+)\s*章/);
+  const countMatch = instruction.match(/(?:推进|生成|写|连载)\s*(\d+)\s*章/) || (!explicitChapterMatch ? instruction.match(/(\d+)\s*章/) : null);
+
+  let targetChapter: number | undefined;
+  let count = 1;
+  let regenerate = false;
+
+  if (explicitChapterMatch && !countMatch) {
+    targetChapter = Math.max(1, Number(explicitChapterMatch[1]));
+    const existingCh = db
+      .prepare('SELECT id FROM chapters WHERE project_id = ? AND chapter_index = ? AND deleted_at IS NULL')
+      .get(project.id, targetChapter);
+    regenerate = Boolean(existingCh) || isRegenerate;
+    count = 1;
+  } else {
+    count = countMatch ? Math.min(10, Math.max(1, Number(countMatch[1]))) : 1;
+  }
+
+  const blueprintChapter = targetChapter ?? nextIdx;
+  const cleanedNote = instruction
+    .replace(/^(?:请|帮我)?(?:推进|继续|生成|写|连载|重修|重写|修改)?\s*(?:第\s*\d+\s*章|\d+\s*章|下一章)?[，,：:\s]*/i, '')
+    .trim();
+  const effectiveNote = cleanedNote || (instruction && !/^(?:推进|继续|生成|写)?\s*\d*\s*章?$/i.test(instruction) ? instruction : '');
+
+  let updatedBlueprint = null;
+  if (effectiveNote) {
+    const existingBp = await getBlueprint(project.id, userId, blueprintChapter);
+    const mergedNotes = existingBp?.authorNotes
+      ? (existingBp.authorNotes.includes(effectiveNote)
+          ? existingBp.authorNotes
+          : `${existingBp.authorNotes}\n【总编指令】${effectiveNote}`)
+      : `【总编指令】${effectiveNote}`;
+
+    updatedBlueprint = await upsertBlueprint(project.id, userId, blueprintChapter, {
+      title: existingBp?.title || `第 ${blueprintChapter} 章`,
+      goal: existingBp?.goal?.primary ? existingBp.goal : { primary: effectiveNote },
+      conflict: existingBp?.conflict || '',
+      hook: existingBp?.hook || '',
+      sceneBeats: existingBp?.sceneBeats || [],
+      acceptanceCriteria: existingBp?.acceptanceCriteria || [],
+      authorNotes: mergedNotes,
+      status: existingBp?.status === 'committed' ? 'committed' : 'ready',
+    });
+  }
+
+  const blockedBy = getBlockingDecision(project.id, blueprintChapter, db);
+  if (blockedBy) {
+    return c.json({
+      success: true,
+      action: 'blocked',
+      targetChapter: blueprintChapter,
+      count,
+      regenerate,
+      blueprint: updatedBlueprint,
+      blockedBy,
+      message: `指令已暂存，但流水线被「${blockedBy.title}」阻塞，请先拍板。`,
+    });
+  }
+
+  return c.json({
+    success: true,
+    action: 'generate_chapters',
+    count,
+    targetChapter,
+    regenerate,
+    blueprint: updatedBlueprint,
+    directiveApplied: Boolean(effectiveNote),
+    message: effectiveNote
+      ? `已将总编指令写入第 ${blueprintChapter} 章蓝图并准备${regenerate ? '重修' : '起草'}。`
+      : `准备${regenerate ? `重修第 ${blueprintChapter} 章` : `推进 ${count} 章`}。`,
+  });
+});
+
+// ========== Chief Editor Decisions (剧情分叉拍板) ==========
+
+pipelineRoutes.get('/:projectId/decisions', async (c) => {
+  const db = c.env.DB;
+  const projectId = c.req.param('projectId');
+  const status = (c.req.query('status') || 'pending') as 'pending' | 'resolved' | 'dismissed' | 'all';
+
+  const project = db
+    .prepare('SELECT id FROM projects WHERE (id = ? OR name = ?) AND deleted_at IS NULL LIMIT 1')
+    .get(projectId, projectId) as { id: string } | undefined;
+  if (!project) {
+    return c.json({ success: false, error: 'Project not found' }, 404);
+  }
+
+  const decisions = listDecisions(project.id, { status, limit: 50 }, db);
+  return c.json({ success: true, decisions });
+});
+
+pipelineRoutes.post('/:projectId/decisions', async (c) => {
+  const db = c.env.DB;
+  const projectId = c.req.param('projectId');
+  const body = await c.req.json().catch(() => ({}));
+
+  const project = db
+    .prepare('SELECT id FROM projects WHERE (id = ? OR name = ?) AND deleted_at IS NULL LIMIT 1')
+    .get(projectId, projectId) as { id: string } | undefined;
+  if (!project) {
+    return c.json({ success: false, error: 'Project not found' }, 404);
+  }
+
+  if (!body.title || !Array.isArray(body.options) || body.options.length === 0) {
+    return c.json({ success: false, error: 'title and options are required' }, 400);
+  }
+
+  const decision = createDecision({
+    projectId: project.id,
+    chapterIndex: typeof body.chapterIndex === 'number' ? body.chapterIndex : null,
+    kind: body.kind || 'plot_fork',
+    title: String(body.title),
+    summary: String(body.summary || ''),
+    options: body.options,
+    blocking: body.blocking !== false,
+  }, db);
+
+  return c.json({ success: true, decision });
+});
+
+pipelineRoutes.post('/:projectId/decisions/propose', async (c) => {
+  const db = c.env.DB;
+  const projectId = c.req.param('projectId');
+  const body = await c.req.json().catch(() => ({}));
+
+  const project = db
+    .prepare('SELECT id FROM projects WHERE (id = ? OR name = ?) AND deleted_at IS NULL LIMIT 1')
+    .get(projectId, projectId) as { id: string } | undefined;
+  if (!project) {
+    return c.json({ success: false, error: 'Project not found' }, 404);
+  }
+
+  const state = db
+    .prepare('SELECT next_chapter_index FROM states WHERE project_id = ?')
+    .get(project.id) as { next_chapter_index?: number } | undefined;
+  const chapterIndex = Number.isFinite(Number(body.chapterIndex)) && Number(body.chapterIndex) > 0
+    ? Number(body.chapterIndex)
+    : Math.max(1, Number(state?.next_chapter_index) || 1);
+
+  const useAi = body.useAi !== false;
+  const aiConfig = useAi ? await getAIConfigFromRegistry(db, 'generate_chapter').catch(() => null) : null;
+
+  const decision = await proposePlotForkDecision({
+    projectId: project.id,
+    chapterIndex,
+    prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
+    aiConfig,
+    db,
+  });
+
+  return c.json({ success: true, decision });
+});
+
+pipelineRoutes.post('/:projectId/decisions/:decisionId/resolve', async (c) => {
+  const db = c.env.DB;
+  const projectId = c.req.param('projectId');
+  const decisionId = c.req.param('decisionId');
+  const userId = ((c as any).get('userId') as string | undefined) || 'local-user';
+  const body = await c.req.json().catch(() => ({}));
+  const optionId = typeof body.optionId === 'string' ? body.optionId : '';
+  const note = typeof body.note === 'string' ? body.note : undefined;
+
+  if (!optionId) {
+    return c.json({ success: false, error: 'optionId is required' }, 400);
+  }
+
+  const project = db
+    .prepare('SELECT id FROM projects WHERE (id = ? OR name = ?) AND deleted_at IS NULL LIMIT 1')
+    .get(projectId, projectId) as { id: string } | undefined;
+  if (!project) {
+    return c.json({ success: false, error: 'Project not found' }, 404);
+  }
+
+  try {
+    const result = resolveDecision(project.id, decisionId, { optionId, note }, userId, db);
+    return c.json({ success: true, ...result });
+  } catch (err) {
+    return c.json({ success: false, error: (err as Error).message }, 400);
+  }
+});
+
+pipelineRoutes.post('/:projectId/decisions/:decisionId/dismiss', async (c) => {
+  const db = c.env.DB;
+  const projectId = c.req.param('projectId');
+  const decisionId = c.req.param('decisionId');
+
+  const project = db
+    .prepare('SELECT id FROM projects WHERE (id = ? OR name = ?) AND deleted_at IS NULL LIMIT 1')
+    .get(projectId, projectId) as { id: string } | undefined;
+  if (!project) {
+    return c.json({ success: false, error: 'Project not found' }, 404);
+  }
+
+  try {
+    const decision = dismissDecision(project.id, decisionId, db);
+    return c.json({ success: true, decision });
+  } catch (err) {
+    return c.json({ success: false, error: (err as Error).message }, 404);
+  }
+});
+
+/**
+ * 对已有正文的章节手动触发 1 轮 AI 自愈修补并生成 Diff
+ */
+pipelineRoutes.post('/:projectId/chapters/:chapterIndex/self-repair', async (c) => {
+  const db = c.env.DB;
+  const projectId = c.req.param('projectId');
+  const userId = ((c as any).get('userId') as string | undefined) || 'local-user';
+  const chapterIndex = Number.parseInt(c.req.param('chapterIndex'), 10);
+  if (!Number.isFinite(chapterIndex) || chapterIndex <= 0) {
+    return c.json({ success: false, error: 'Invalid chapterIndex' }, 400);
+  }
+
+  const project = db
+    .prepare('SELECT id, name, bible FROM projects WHERE (id = ? OR name = ?) AND deleted_at IS NULL LIMIT 1')
+    .get(projectId, projectId) as { id: string; name: string; bible: string } | undefined;
+  if (!project) {
+    return c.json({ success: false, error: 'Project not found' }, 404);
+  }
+
+  const chapter = db
+    .prepare('SELECT content FROM chapters WHERE project_id = ? AND chapter_index = ? AND deleted_at IS NULL')
+    .get(project.id, chapterIndex) as { content?: string } | undefined;
+  if (!chapter?.content) {
+    return c.json({ success: false, error: '该章尚未生成正文，无法自愈修补' }, 400);
+  }
+
+  const aiConfig = await getAIConfigFromRegistry(db, 'generate_chapter').catch(() => null);
+  if (!aiConfig) {
+    return c.json({ success: false, error: '未配置可用的 AI 模型，请先在模型设置中完成配置' }, 400);
+  }
+
+  const stateRow = db
+    .prepare('SELECT total_chapters, min_chapter_words, rolling_summary, open_loops FROM states WHERE project_id = ?')
+    .get(project.id) as { total_chapters?: number; min_chapter_words?: number; rolling_summary?: string; open_loops?: string } | undefined;
+  const blueprint = await getBlueprint(project.id, userId, chapterIndex);
+  const minChapterWords = Number(stateRow?.min_chapter_words) || 2500;
+
+  const beforeText = chapter.content;
+  const beforeQc = evaluateNovelHeuristics({
+    chapterText: beforeText,
+    minChapterWords,
+    chapterGoal: blueprint?.goal?.primary,
+  });
+
+  const startedAt = Date.now();
+  const contextPkg = buildContextPackage({
+    taskId: `repair-chapter-${chapterIndex}`,
+    projectId: project.id,
+    chapterIndex,
+    taskType: 'chapter_repair',
+    rollingSummary: stateRow?.rolling_summary || '',
+    currentBlueprint: blueprint ? JSON.stringify(blueprint) : undefined,
+    goalHint: blueprint?.authorNotes || blueprint?.goal?.primary,
+    totalChapters: Number(stateRow?.total_chapters) || 100,
+    db,
+    persist: true,
+  });
+  const fullSystemPrompt = `${AGENT_SYSTEM_PROMPT}\n\n${serializeContextPackage(contextPkg)}`;
+  const { runtime, adapter } = createAgentRuntimeAdapter(aiConfig);
+  const observer = startAgentRun({
+    projectId: project.id,
+    chapterIndex,
+    taskType: 'chapter_self_repair',
+    runtime,
+    provider: aiConfig.provider,
+    model: aiConfig.model,
+    contextPackageId: contextPkg.id,
+    promptHash: contextPkg.promptHash,
+    db,
+  });
+
+  observer.recordSpan({
+    spanType: 'eval_gate',
+    name: 'manual_repair_baseline_qc',
+    status: 'ok',
+    durationMs: 1,
+    outputPreview: { score: beforeQc.overallScore, issues: beforeQc.issues, gateFailures: beforeQc.gateFailures },
+  });
+
+  let openLoops: string[] = [];
+  try {
+    const parsed = JSON.parse(stateRow?.open_loops || '[]');
+    if (Array.isArray(parsed)) openLoops = parsed.map(String);
+  } catch { /* ignore */ }
+
+  const executor = new ToolExecutor({
+    bible: project.bible || '',
+    rollingSummary: stateRow?.rolling_summary || '',
+    openLoops,
+    lastChapters: [],
+    chapterIndex,
+    totalChapters: Number(stateRow?.total_chapters) || 100,
+    minChapterWords,
+  }, aiConfig);
+
+  const repairPrompt = [
+    `下面是第 ${chapterIndex} 章的当前正文草稿（综合质检 ${beforeQc.overallScore}/100）：`,
+    beforeQc.gateFailures.length ? `未通过硬门禁：\n- ${beforeQc.gateFailures.join('\n- ')}` : '',
+    beforeQc.issues.length ? `待修复问题：\n- ${beforeQc.issues.join('\n- ')}` : '',
+    blueprint?.authorNotes ? `总编批注要求：${blueprint.authorNotes}` : '',
+    `【原稿正文】\n${beforeText}`,
+    '请在保留剧情与人物连贯性的基础上精修问题段落，清除 AI 腔套话并拉高钩子张力，完成后调用 submit_proposal 提交修补后的完整章节正文。',
+  ].filter(Boolean).join('\n\n');
+
+  const loopResult = await runAgentLoop({
+    adapter,
+    systemPrompt: fullSystemPrompt,
+    executor: async (name, args) => executor.execute({ tool: name, args: args || {} }),
+    maxIterations: 3,
+    initialUserMessage: repairPrompt,
+    spanNamePrefix: 'self_repair_turn',
+    observer,
+  });
+
+  const durationMs = Date.now() - startedAt;
+  if (loopResult.status !== 'completed' || !loopResult.proposal) {
+    observer.finish({
+      status: 'failed',
+      turns: loopResult.turns,
+      toolCallsCount: loopResult.toolCallsCount,
+      inputTokens: loopResult.usage.inputTokens,
+      outputTokens: loopResult.usage.outputTokens,
+      cacheReadTokens: loopResult.usage.cacheHitTokens || 0,
+      cacheCreationTokens: loopResult.usage.cacheCreationTokens || 0,
+      durationMs,
+      errorMessage: loopResult.error || 'Agent 未能提交自愈提案',
+    });
+    return c.json({ success: false, error: loopResult.error || 'Agent 未能完成自愈修补' }, 500);
+  }
+
+  const imported = importProposal(loopResult.proposal);
+  if (!imported.success || !imported.data?.chapter_text || imported.data.chapter_text.length < 50) {
+    observer.finish({ status: 'failed', durationMs, errorMessage: imported.error || '自愈正文解析失败' });
+    return c.json({ success: false, error: imported.error || '自愈正文解析失败' }, 500);
+  }
+
+  const afterText = imported.data.chapter_text;
+  const afterQc = evaluateNovelHeuristics({
+    chapterText: afterText,
+    minChapterWords,
+    chapterGoal: blueprint?.goal?.primary,
+  });
+
+  const cacheHitRate = computeCacheHitRate(loopResult.usage.inputTokens, loopResult.usage.cacheHitTokens || 0);
+  const estCost = estimateCost(
+    aiConfig.model,
+    loopResult.usage.inputTokens,
+    loopResult.usage.outputTokens,
+    loopResult.usage.cacheHitTokens || 0,
+    loopResult.usage.cacheCreationTokens || 0,
+  );
+
+  const revision = saveChapterRevision({
+    projectId: project.id,
+    chapterIndex,
+    revisionType: 'self_repair',
+    beforeText,
+    afterText,
+    beforeScore: Math.round(beforeQc.overallScore),
+    afterScore: Math.round(afterQc.overallScore),
+    issues: [...beforeQc.gateFailures, ...beforeQc.issues],
+    runId: observer.runId,
+    cacheHitRate,
+    estimatedCost: estCost,
+    durationMs,
+  }, db);
+
+  db.prepare(`
+    UPDATE chapters SET content = ? WHERE project_id = ? AND chapter_index = ? AND deleted_at IS NULL
+  `).run(afterText, project.id, chapterIndex);
+
+  const passed = afterQc.gateFailures.length === 0 && afterQc.overallScore >= QC_AUTO_GATE_THRESHOLD;
+  const qcPayload = {
+    passed,
+    score: Math.round(afterQc.overallScore),
+    issues: [
+      ...afterQc.gateFailures.map((d) => ({ type: 'structure', severity: 'critical', description: d })),
+      ...afterQc.issues.map((d) => ({ type: 'style', severity: 'major', description: d })),
+    ],
+    suggestions: [...afterQc.gateFailures, ...afterQc.issues],
+    heuristicDimensions: afterQc.dimensions,
+    gateFailures: afterQc.gateFailures,
+    selfRepaired: true,
+    beforeScore: Math.round(beforeQc.overallScore),
+    afterScore: Math.round(afterQc.overallScore),
+    revisionId: revision.id,
+    timestamp: new Date().toISOString(),
+  };
+
+  db.prepare(`
+    INSERT INTO chapter_qc (project_id, chapter_index, qc_json, passed, score)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(project_id, chapter_index) DO UPDATE SET
+      qc_json = excluded.qc_json,
+      passed = excluded.passed,
+      score = excluded.score,
+      created_at = (unixepoch() * 1000)
+  `).run(project.id, chapterIndex, JSON.stringify(qcPayload), passed ? 1 : 0, Math.round(afterQc.overallScore));
+
+  await upsertBlueprint(project.id, userId, chapterIndex, {
+    title: blueprint?.title || extractChapterTitle(afterText, chapterIndex),
+    goal: blueprint?.goal || { primary: '' },
+    conflict: blueprint?.conflict || '',
+    hook: blueprint?.hook || '',
+    sceneBeats: blueprint?.sceneBeats || [],
+    acceptanceCriteria: blueprint?.acceptanceCriteria || [],
+    authorNotes: blueprint?.authorNotes || '',
+    status: passed ? 'drafted' : 'reviewing',
+  });
+
+  observer.recordSpan({
+    spanType: 'eval_gate',
+    name: 'self_repair_qc_verify',
+    status: 'ok',
+    durationMs: 1,
+    outputPreview: { beforeScore: beforeQc.overallScore, afterScore: afterQc.overallScore, diffBlocks: revision.diff.length },
+  });
+  observer.finish({
+    status: 'completed',
+    turns: loopResult.turns,
+    toolCallsCount: loopResult.toolCallsCount,
+    inputTokens: loopResult.usage.inputTokens,
+    outputTokens: loopResult.usage.outputTokens,
+    cacheReadTokens: loopResult.usage.cacheHitTokens || 0,
+    cacheCreationTokens: loopResult.usage.cacheCreationTokens || 0,
+    durationMs,
+    metadata: { revisionId: revision.id, beforeScore: beforeQc.overallScore, afterScore: afterQc.overallScore },
+  });
+
+  return c.json({
+    success: true,
+    revision,
+    beforeScore: Math.round(beforeQc.overallScore),
+    afterScore: Math.round(afterQc.overallScore),
+    content: afterText,
+  });
 });

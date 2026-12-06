@@ -216,6 +216,14 @@ export type EnhancedWriteChapterParams = {
   agentMaxTurns?: number;
   /** Agent AI 调用预算（默认 15） */
   agentMaxAICalls?: number;
+  /** 自动启发式质检自愈阈值（默认 82） */
+  qcAutoRepairThreshold?: number;
+  /** 禁用 Agent 自动自愈轮（默认 false） */
+  disableAgentSelfRepair?: boolean;
+  /** 测试用自定义 Agent Runtime Adapter 注入 */
+  customAgentAdapter?: import('./agent/adapters/types.js').AgentRuntimeAdapter;
+  /** 测试用指定 SQLite 实例注入 */
+  db?: import('better-sqlite3').Database;
   /** 进度回调 */
   onProgress?: (message: string, status?: 'analyzing' | 'planning' | 'generating' | 'reviewing' | 'repairing' | 'saving' | 'updating_summary') => void;
 };

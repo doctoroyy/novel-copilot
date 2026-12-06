@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import { getDb } from '../db/db.js';
+import { startAgentRun } from './agentObservability.js';
 
 export type StoryEntityType =
   | 'premise'
@@ -915,23 +916,60 @@ export async function extractFromTextWithLLM(
   const prompt = `【待提取文本】\n${text.slice(0, 8000)}`.trim();
 
   let extracted: { entities: any[]; threads: any[]; notes: any[] };
+  let fallbackRuleBased = false;
+  const startedAt = Date.now();
+  const observer = startAgentRun({
+    projectId: project.id,
+    taskType: 'vault_extract',
+    runtime: 'direct_text',
+    provider: aiConfig.provider,
+    model: aiConfig.model,
+    db,
+  });
 
   try {
     const { generateTextWithRetry } = await import('../services/aiClient.js');
+    const llmStartedAt = Date.now();
     const raw = await generateTextWithRetry(
       aiConfig,
       { system, prompt, temperature: 0.2, maxTokens: 2000 },
       1,
       { phase: 'other' },
     );
+    observer.recordSpan({
+      spanType: 'llm_turn',
+      name: 'extract_vault_assets',
+      status: 'ok',
+      durationMs: Date.now() - llmStartedAt,
+      outputPreview: raw.slice(0, 240),
+    });
     // Extract JSON from the response (handle markdown code fences)
     const jsonMatch = raw.match(/\{[\s\S]*\}/);
     if (!jsonMatch) throw new Error('LLM 未返回有效 JSON');
     extracted = JSON.parse(jsonMatch[0]);
   } catch (e) {
+    fallbackRuleBased = true;
     console.warn('[extractLLM] falling back to rule-based:', (e as Error).message);
+    observer.recordSpan({
+      spanType: 'llm_turn',
+      name: 'extract_vault_assets',
+      status: 'error',
+      durationMs: Date.now() - startedAt,
+      errorMessage: (e as Error).message,
+    });
     extracted = extractCandidatesFromText(text);
   }
+
+  observer.finish({
+    status: 'completed',
+    turns: 1,
+    durationMs: Date.now() - startedAt,
+    metadata: {
+      fallbackRuleBased,
+      entitiesCount: extracted.entities.length,
+      threadsCount: extracted.threads.length,
+    },
+  });
 
   const id = randomUUID();
   const ts = nowMs();

@@ -360,3 +360,118 @@
   from { transform: translateX(32px); opacity: 0.5; }
   to { transform: translateX(0); opacity: 1; }
 }
+
+/* 自愈 Diff 对比卡片（红删 / 绿增） */
+.atelier-diff-card {
+  border: 1px solid var(--at-border);
+  border-radius: 11px;
+  overflow: hidden;
+  font-family: var(--at-font-serif);
+  font-size: 14px;
+  line-height: 1.82;
+  background: var(--at-card);
+  box-shadow: var(--at-shadow-xs);
+}
+.atelier-diff-meta {
+  padding: 6px 14px;
+  font-family: var(--at-font-mono);
+  font-size: 10.5px;
+  color: var(--at-ink-3);
+  background: var(--at-card-subtle);
+  border-bottom: 1px solid var(--at-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.atelier-diff-del {
+  background: var(--at-vermilion-soft);
+  color: var(--at-vermilion);
+  padding: 10px 15px;
+  text-decoration: line-through;
+  text-decoration-thickness: 1.2px;
+}
+.atelier-diff-add {
+  background: var(--at-jade-soft);
+  color: var(--at-jade);
+  padding: 10px 15px;
+}
+
+/* 剧情分叉双列拍板选项 */
+.atelier-fork-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 720px) {
+  .atelier-fork-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.atelier-fork-opt {
+  text-align: left;
+  border: 1px solid var(--at-border-strong);
+  border-radius: 10px;
+  padding: 11px 13px;
+  cursor: pointer;
+  background: var(--at-card-subtle);
+  transition: all 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.atelier-fork-opt:hover:not(:disabled) {
+  border-color: var(--at-jade);
+  background: var(--at-jade-soft);
+  transform: translateY(-1px);
+}
+.atelier-fork-opt:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+/* 将 shadcn 语义变量对齐到 Atelier v3 宣纸/墨夜双主题（涵盖 Dialog Portal） */
+body:has(.atelier-shell),
+.atelier-shell {
+  --background: var(--at-card);
+  --foreground: var(--at-ink-1);
+  --card: var(--at-card);
+  --card-foreground: var(--at-ink-1);
+  --popover: var(--at-card);
+  --popover-foreground: var(--at-ink-1);
+  --primary: var(--at-ink-1);
+  --primary-foreground: #FFFDF9;
+  --secondary: var(--at-card-subtle);
+  --secondary-foreground: var(--at-ink-1);
+  --muted: var(--at-card-subtle);
+  --muted-foreground: var(--at-ink-3);
+  --accent: var(--at-jade-soft);
+  --accent-foreground: var(--at-jade);
+  --destructive: var(--at-vermilion);
+  --destructive-foreground: #FFFDF9;
+  --border: var(--at-border-strong);
+  --input: var(--at-border-strong);
+  --ring: var(--at-ink-2);
+}
+
+.dark body:has(.atelier-shell),
+.dark .atelier-shell {
+  --background: var(--at-card);
+  --foreground: var(--at-ink-1);
+  --card: var(--at-card);
+  --card-foreground: var(--at-ink-1);
+  --popover: var(--at-card);
+  --popover-foreground: var(--at-ink-1);
+  --primary: var(--at-jade);
+  --primary-foreground: #0B0B0A;
+  --secondary: var(--at-card-subtle);
+  --secondary-foreground: var(--at-ink-1);
+  --muted: var(--at-card-subtle);
+  --muted-foreground: var(--at-ink-3);
+  --accent: var(--at-jade-soft);
+  --accent-foreground: var(--at-jade);
+  --destructive: var(--at-vermilion);
+  --destructive-foreground: #FFFDF9;
+  --border: var(--at-border-strong);
+  --input: var(--at-border-strong);
+  --ring: var(--at-jade);
+}

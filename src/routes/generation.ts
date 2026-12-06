@@ -52,6 +52,9 @@ import {
 } from '../services/imagineTemplateJobService.js';
 import { ExploreAgentOrchestrator, type ExploreProgressEvent } from '../agent/explore/orchestrator.js';
 import type { ExploreToolContext } from '../agent/explore/tools.js';
+import { getBlueprint, upsertBlueprint, type ChapterBlueprint } from '../services/chapterBlueprintService.js';
+import { getBlockingDecision } from '../services/agentDecisionService.js';
+import { startAgentRun, type AgentRunObserver } from '../services/agentObservability.js';
 
 export const generationRoutes = new Hono<{ Bindings: Env }>();
 
@@ -552,6 +555,24 @@ export async function runOutlineGenerationTaskInBackground(params: {
         ? Number(project.min_chapter_words)
         : DEFAULT_MIN_CHAPTER_WORDS);
 
+    const outlineStartedAt = Date.now();
+    const outlineObserver = startAgentRun({
+      projectId: project.id,
+      taskType: 'outline_generate',
+      runtime: 'direct_text',
+      provider: aiConfig.provider,
+      model: aiConfig.model,
+      metadata: {
+        targetChapters,
+        appendMode: Boolean(appendMode),
+        refineMode: Boolean(refineMode),
+      },
+      db: env.DB,
+    });
+    let outlineRunStatus: 'completed' | 'failed' | 'cancelled' = 'completed';
+    let outlineRunError: string | undefined;
+
+    try {
     await updateTaskMessage(
       env.DB,
       taskId,
@@ -568,6 +589,7 @@ export async function runOutlineGenerationTaskInBackground(params: {
         aiConfig,
         effectiveMinChapterWords,
         refineVolumeIndices,
+        observer: outlineObserver,
       });
       return;
     }
@@ -575,6 +597,8 @@ export async function runOutlineGenerationTaskInBackground(params: {
     try {
       await consumeCredit(env.DB, userId, 'generate_outline', appendMode ? `追加卷: ${project.name}` : `生成大纲: ${project.name}`);
     } catch (creditError) {
+      outlineRunStatus = 'failed';
+      outlineRunError = (creditError as Error).message;
       await completeTask(env.DB, taskId, false, (creditError as Error).message);
       return;
     }
@@ -594,6 +618,7 @@ export async function runOutlineGenerationTaskInBackground(params: {
       await runAppendVolumesMode({
         env, taskId, project, bible, aiConfig,
         effectiveMinChapterWords, newVolumeCount, chaptersPerVolume,
+        observer: outlineObserver,
       });
       return;
     }
@@ -674,12 +699,20 @@ export async function runOutlineGenerationTaskInBackground(params: {
         12
       );
 
+      const masterSpanStart = Date.now();
       masterOutline = await generateMasterOutline(aiConfig, {
         bible,
         targetChapters,
         targetWordCount,
         characters,
         minChapterWords: effectiveMinChapterWords,
+      });
+      outlineObserver.recordSpan({
+        spanType: 'llm_turn',
+        name: 'generate_master_outline',
+        status: 'ok',
+        durationMs: Date.now() - masterSpanStart,
+        outputPreview: { volumes: masterOutline.volumes?.length || 0 },
       });
     }
 
@@ -700,6 +733,8 @@ export async function runOutlineGenerationTaskInBackground(params: {
         return;
       }
       if (currentRuntime.cancelRequested) {
+        outlineRunStatus = 'cancelled';
+        outlineRunError = '任务已取消';
         await completeTask(env.DB, taskId, false, '任务已取消');
         return;
       }
@@ -726,6 +761,7 @@ export async function runOutlineGenerationTaskInBackground(params: {
         computeOutlineProgress(i, totalVolumes)
       );
 
+      const volSpanStart = Date.now();
       const chapters = await generateVolumeChapters(aiConfig, {
         bible,
         masterOutline,
@@ -744,6 +780,13 @@ export async function runOutlineGenerationTaskInBackground(params: {
             computeOutlineProgress(i, totalVolumes)
           );
         },
+      });
+      outlineObserver.recordSpan({
+        spanType: 'llm_turn',
+        name: `generate_volume_${i + 1}`,
+        status: 'ok',
+        durationMs: Date.now() - volSpanStart,
+        outputPreview: { title: vol.title, chapters: chapters.length },
       });
 
       const normalizedVolume = normalizeVolume(vol, i, chapters);
@@ -781,6 +824,17 @@ export async function runOutlineGenerationTaskInBackground(params: {
 
     await updateTaskMessage(env.DB, taskId, '大纲生成完成', OUTLINE_TASK_PROGRESS_TOTAL);
     await completeTask(env.DB, taskId, true, undefined);
+    } catch (innerErr) {
+      outlineRunStatus = 'failed';
+      outlineRunError = (innerErr as Error).message || '大纲生成失败';
+      throw innerErr;
+    } finally {
+      outlineObserver.finish({
+        status: outlineRunStatus,
+        durationMs: Date.now() - outlineStartedAt,
+        errorMessage: outlineRunError,
+      });
+    }
   } catch (error) {
     console.error(`Outline task ${taskId} failed:`, error);
     await completeTask(env.DB, taskId, false, (error as Error).message || '大纲生成失败');
@@ -799,8 +853,9 @@ async function runAppendVolumesMode(params: {
   effectiveMinChapterWords: number;
   newVolumeCount: number;
   chaptersPerVolume: number;
+  observer?: AgentRunObserver;
 }) {
-  const { env, taskId, project, bible, aiConfig, effectiveMinChapterWords, newVolumeCount, chaptersPerVolume } = params;
+  const { env, taskId, project, bible, aiConfig, effectiveMinChapterWords, newVolumeCount, chaptersPerVolume, observer } = params;
 
   // 读取现有大纲
   const outlineRecord = getDb().prepare(`
@@ -824,6 +879,7 @@ async function runAppendVolumesMode(params: {
   await updateTaskMessage(env.DB, taskId, `正在基于已有 ${existingVolumes.length} 卷生成 ${newVolumeCount} 个新卷的骨架...`, 10);
 
   // 生成新卷骨架
+  const addSkelStart = Date.now();
   const newVolumesResult = await generateAdditionalVolumes(aiConfig, {
     bible,
     existingOutline: {
@@ -837,6 +893,13 @@ async function runAppendVolumesMode(params: {
     chaptersPerVolume,
     minChapterWords: effectiveMinChapterWords,
     actualStorySummary,
+  });
+  observer?.recordSpan({
+    spanType: 'llm_turn',
+    name: 'append_volumes_skeleton',
+    status: 'ok',
+    durationMs: Date.now() - addSkelStart,
+    outputPreview: { volumes: newVolumesResult.volumes?.length || 0 },
   });
 
   const newVolumeSkeletons = newVolumesResult.volumes || [];
@@ -874,6 +937,7 @@ async function runAppendVolumesMode(params: {
       previousVolumeSummary = buildPreviousVolumeSummary(prevNew);
     }
 
+    const addVolSpanStart = Date.now();
     const chapters = await generateVolumeChapters(aiConfig, {
       bible,
       masterOutline: { mainGoal: existingOutline.mainGoal || '', milestones: existingOutline.milestones || [] },
@@ -895,6 +959,13 @@ async function runAppendVolumesMode(params: {
           computeOutlineProgress(i, newVolumeSkeletons.length)
         );
       },
+    });
+    observer?.recordSpan({
+      spanType: 'llm_turn',
+      name: `append_volume_${globalVolIndex + 1}`,
+      status: 'ok',
+      durationMs: Date.now() - addVolSpanStart,
+      outputPreview: { title: vol.title, chapters: chapters.length },
     });
 
     const normalizedVolume = normalizeVolume(vol, globalVolIndex, chapters);
@@ -947,8 +1018,9 @@ async function runRefineOutlineMode(params: {
   aiConfig: AIConfig;
   effectiveMinChapterWords: number;
   refineVolumeIndices?: number[];
+  observer?: AgentRunObserver;
 }) {
-  const { env, taskId, project, bible, aiConfig, effectiveMinChapterWords, refineVolumeIndices } = params;
+  const { env, taskId, project, bible, aiConfig, effectiveMinChapterWords, refineVolumeIndices, observer } = params;
 
   const outlineRecord = getDb().prepare(`
     SELECT outline_json FROM outlines WHERE project_id = ?
@@ -999,6 +1071,7 @@ async function runRefineOutlineMode(params: {
       i
     );
 
+    const refineSpanStart = Date.now();
     const chapters = await generateVolumeChapters(aiConfig, {
       bible,
       masterOutline: outline,
@@ -1018,6 +1091,13 @@ async function runRefineOutlineMode(params: {
           i
         );
       },
+    });
+    observer?.recordSpan({
+      spanType: 'llm_turn',
+      name: `refine_volume_${volumeIndex + 1}`,
+      status: 'ok',
+      durationMs: Date.now() - refineSpanStart,
+      outputPreview: { title: volume.title, chapters: chapters.length },
     });
 
     volumes[volumeIndex] = normalizeVolume({ ...volume, chapters }, volumeIndex, chapters);
@@ -1179,6 +1259,16 @@ generationRoutes.post('/projects/:name/generate', async (c) => {
 
     // Store the starting index
     const startingChapterIndex = project.next_chapter_index;
+
+    const blockingDecision = getBlockingDecision(project.id, startingChapterIndex, c.env.DB);
+    if (blockingDecision) {
+      return c.json({
+        success: false,
+        code: 'DECISION_BLOCKED',
+        decision: blockingDecision,
+        error: `流水线已暂停，请先拍板剧情分叉：${blockingDecision.title}`,
+      }, 409);
+    }
 
     // 1. Create a Generation Task in D1
     // (This signals to active-task API that a task is now 'running')
@@ -1745,6 +1835,24 @@ export async function runChapterGenerationTaskInBackground(params: {
       return;
     }
 
+    // 检查剧情分叉阻塞门禁：命中未拍板分叉时安全暂停后续章节
+    const blockingDecision = getBlockingDecision(project.id, chapterIndex, env.DB);
+    if (blockingDecision) {
+      const pauseMsg = `流水线在第 ${chapterIndex} 章前暂停，等待总编拍板：${blockingDecision.title}`;
+      await updateTaskMessage(env.DB, taskId, pauseMsg, chapterIndex);
+      await completeTask(env.DB, taskId, true, pauseMsg);
+      await emitProgressEvent({
+        userId,
+        projectName: project.name,
+        current: completedCount,
+        total: task.targetCount,
+        chapterIndex,
+        status: 'done',
+        message: pauseMsg,
+      });
+      return;
+    }
+
     await updateTaskMessage(env.DB, taskId, `正在生成第 ${chapterIndex} 章...`, chapterIndex);
     await emitProgressEvent({
       userId,
@@ -1846,6 +1954,51 @@ export async function runChapterGenerationTaskInBackground(params: {
 
         chapterGoalHint = parts.join('\n');
       }
+
+      // 注入总编蓝图与自然语言导演要求（最高优先级）
+      let chapterBlueprint: ChapterBlueprint | null = null;
+      try {
+        chapterBlueprint = await getBlueprint(project.id, userId, chapterIndex);
+      } catch {
+        // 兼容尚未创建蓝图表的情况
+      }
+      if (chapterBlueprint) {
+        if (chapterBlueprint.title && !outlineTitle) {
+          outlineTitle = chapterBlueprint.title;
+        }
+        const bpParts: string[] = ['【总编导演指令与章节蓝图（最高优先级，必须严格执行）】'];
+        if (chapterBlueprint.title) bpParts.push(`- 指定章名: ${chapterBlueprint.title}`);
+        if (chapterBlueprint.goal?.primary) bpParts.push(`- 本章核心目标: ${chapterBlueprint.goal.primary}`);
+        if (chapterBlueprint.conflict) bpParts.push(`- 核心冲突: ${chapterBlueprint.conflict}`);
+        if (chapterBlueprint.hook) bpParts.push(`- 章末钩子要求: ${chapterBlueprint.hook}`);
+        if (chapterBlueprint.sceneBeats?.length) {
+          bpParts.push(
+            `- 场景节拍:\n${chapterBlueprint.sceneBeats.map((b, idx) => `  ${idx + 1}. ${b.summary}`).join('\n')}`,
+          );
+        }
+        if (chapterBlueprint.authorNotes?.trim()) {
+          bpParts.push(`- 总编批注/特别要求:\n${chapterBlueprint.authorNotes.trim()}`);
+        }
+        if (chapterBlueprint.acceptanceCriteria?.length) {
+          bpParts.push(`- 验收标准: ${chapterBlueprint.acceptanceCriteria.join('；')}`);
+        }
+        chapterGoalHint = [bpParts.join('\n'), chapterGoalHint].filter(Boolean).join('\n\n');
+
+        if (enhancedOutline) {
+          if (chapterBlueprint.goal?.primary) {
+            enhancedOutline.goal = { ...enhancedOutline.goal, primary: chapterBlueprint.goal.primary };
+          }
+          if (chapterBlueprint.hook) {
+            enhancedOutline.hook = { ...enhancedOutline.hook, content: chapterBlueprint.hook };
+          }
+        }
+        try {
+          await upsertBlueprint(project.id, userId, chapterIndex, { status: 'generating' });
+        } catch {
+          // ignore
+        }
+      }
+
       const shouldEnforceStoryContract = hasStoryContract(enhancedOutline?.storyContract);
 
       const summaryUpdateInterval = await getSummaryUpdateInterval(env.DB, env);
@@ -1928,6 +2081,7 @@ export async function runChapterGenerationTaskInBackground(params: {
 
         result = await writeEnhancedChapter({
           aiConfig,
+          projectId: project.id,
           fallbackConfigs,
           summaryAiConfig: effectiveSummaryAiConfig,
           bible: project.bible,
@@ -2108,6 +2262,27 @@ export async function runChapterGenerationTaskInBackground(params: {
           result.qcResult.passed ? 1 : 0,
           result.qcResult.score
         ).run();
+      }
+
+      // 同步章节蓝图状态：低于 82 分未通过则进入 reviewing（供看板归入 qc/review），否则标记为 drafted
+      try {
+        const qcScore = result.qcResult?.score;
+        const qcPassed = result.qcResult?.passed ?? true;
+        const nextBpStatus = (qcScore !== undefined && (!qcPassed || qcScore < 82)) ? 'reviewing' : 'drafted';
+        if (chapterBlueprint || result.qcResult) {
+          await upsertBlueprint(project.id, userId, chapterIndex, {
+            title: chapterBlueprint?.title || outlineTitle || `第 ${chapterIndex} 章`,
+            goal: chapterBlueprint?.goal || { primary: enhancedOutline?.goal?.primary || '' },
+            conflict: chapterBlueprint?.conflict || '',
+            hook: chapterBlueprint?.hook || enhancedOutline?.hook?.content || '',
+            sceneBeats: chapterBlueprint?.sceneBeats || [],
+            acceptanceCriteria: chapterBlueprint?.acceptanceCriteria || [],
+            authorNotes: chapterBlueprint?.authorNotes || '',
+            status: nextBpStatus,
+          });
+        }
+      } catch {
+        // 蓝图状态更新非致命
       }
 
       await appendSummaryMemorySnapshot({
@@ -2404,6 +2579,16 @@ generationRoutes.post('/projects/:name/generate-stream', async (c) => {
       }
       chaptersToGenerate = Math.min(requestedCount, remaining);
     }
+  }
+
+  const blockingDecision = getBlockingDecision(project.id, startingIndex, c.env.DB);
+  if (blockingDecision) {
+    return c.json({
+      success: false,
+      code: 'DECISION_BLOCKED',
+      decision: blockingDecision,
+      error: `流水线已暂停，请先拍板剧情分叉：${blockingDecision.title}`,
+    }, 409);
   }
 
   let runningTaskCheck = await checkRunningTask(c.env.DB, project.id, userId);
@@ -3294,6 +3479,8 @@ generationRoutes.post('/projects/:name/outline/add-volumes', async (c) => {
       }, 5000);
 
       let taskId: number | undefined;
+      const addVolStartedAt = Date.now();
+      let addVolObserver: AgentRunObserver | undefined;
       try {
         // 获取项目
         const project = getDb().prepare(`
@@ -3351,6 +3538,15 @@ generationRoutes.post('/projects/:name/outline/add-volumes', async (c) => {
           `正在基于已有 ${existingVolumes.length} 卷生成 ${newVolumeCount} 个新卷...`
         );
         taskId = bgResult.taskId;
+        addVolObserver = startAgentRun({
+          projectId,
+          taskType: 'outline_add_volumes',
+          runtime: 'direct_text',
+          provider: aiConfig.provider,
+          model: aiConfig.model,
+          metadata: { newVolumeCount, chaptersPerVolume },
+          db: c.env.DB,
+        });
 
         sendEvent('start', {
           totalVolumes: newVolumeCount,
@@ -3367,6 +3563,7 @@ generationRoutes.post('/projects/:name/outline/add-volumes', async (c) => {
           message: '正在生成新卷骨架...',
         });
 
+        const addSkelStart = Date.now();
         const newVolumesResult = await generateAdditionalVolumes(aiConfig, {
           bible,
           existingOutline: {
@@ -3381,9 +3578,21 @@ generationRoutes.post('/projects/:name/outline/add-volumes', async (c) => {
           minChapterWords: effectiveMinChapterWords,
           actualStorySummary,
         });
+        addVolObserver?.recordSpan({
+          spanType: 'llm_turn',
+          name: 'add_volumes_skeleton',
+          status: 'ok',
+          durationMs: Date.now() - addSkelStart,
+          outputPreview: { volumes: newVolumesResult.volumes?.length || 0 },
+        });
 
         const newVolumeSkeletons = newVolumesResult.volumes || [];
         if (newVolumeSkeletons.length === 0) {
+          addVolObserver?.finish({
+            status: 'failed',
+            durationMs: Date.now() - addVolStartedAt,
+            errorMessage: 'AI 未能生成新卷骨架',
+          });
           await completeTask(c.env.DB, taskId!, false, 'AI 未能生成新卷骨架');
           sendEvent('error', { error: 'AI 未能生成新卷骨架' });
           clearInterval(heartbeatInterval);
@@ -3417,6 +3626,7 @@ generationRoutes.post('/projects/:name/outline/add-volumes', async (c) => {
             previousVolumeSummary = buildPreviousVolumeSummary(prevNew);
           }
 
+          const volSpanStart = Date.now();
           const chapters = await generateVolumeChapters(aiConfig, {
             bible,
             masterOutline: { mainGoal: existingOutline.mainGoal || '', milestones: existingOutline.milestones || [] },
@@ -3439,6 +3649,13 @@ generationRoutes.post('/projects/:name/outline/add-volumes', async (c) => {
                 message: batchMsg,
               });
             },
+          });
+          addVolObserver?.recordSpan({
+            spanType: 'llm_turn',
+            name: `add_volume_${globalVolIndex + 1}`,
+            status: 'ok',
+            durationMs: Date.now() - volSpanStart,
+            outputPreview: { title: vol.title, chapters: chapters.length },
           });
 
           const normalizedVolume = normalizeVolume(vol, globalVolIndex, chapters);
@@ -3475,6 +3692,11 @@ generationRoutes.post('/projects/:name/outline/add-volumes', async (c) => {
         const doneMsg = `追加 ${filledVolumes.length} 卷完成，共新增 ${addedChapters} 章`;
         await updateTaskMessage(c.env.DB, taskId!, doneMsg, newVolumeCount);
         await completeTask(c.env.DB, taskId!, true, undefined);
+        addVolObserver?.finish({
+          status: 'completed',
+          durationMs: Date.now() - addVolStartedAt,
+          metadata: { addedVolumes: filledVolumes.length, addedChapters },
+        });
         sendEvent('done', {
           success: true,
           message: doneMsg,
@@ -3485,6 +3707,11 @@ generationRoutes.post('/projects/:name/outline/add-volumes', async (c) => {
         controller.close();
       } catch (error) {
         console.error('Add volumes error:', error);
+        addVolObserver?.finish({
+          status: 'failed',
+          durationMs: Date.now() - addVolStartedAt,
+          errorMessage: (error as Error).message,
+        });
         // taskId 可能在 catch 之前还没创建，需要安全检查
         if (typeof taskId === 'number') {
           await completeTask(c.env.DB, taskId, false, (error as Error).message).catch(console.warn);

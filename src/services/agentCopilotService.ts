@@ -2,6 +2,7 @@ import type { Database } from 'better-sqlite3';
 import { z } from 'zod';
 import type { AIConfig } from './aiClient.js';
 import { generateTextStreamCollect, generateTextWithRetry } from './aiClient.js';
+import { startAgentRun, type AgentRunObserver } from './agentObservability.js';
 import { normalizeNovelOutline } from '../utils/outline.js';
 import {
   rebaseProjectStateToContinuity,
@@ -1075,8 +1076,10 @@ function buildStreamingAnalysisUserPrompt(
 
 async function repairProposalResponse(
   aiConfig: AIConfig,
-  rawResponse: string
+  rawResponse: string,
+  observer?: AgentRunObserver,
 ): Promise<ProposalResponse | null> {
+  const repairStartedAt = Date.now();
   const repaired = await generateTextWithRetry(aiConfig, {
     system: [
       '你是 JSON 修复器。',
@@ -1096,6 +1099,14 @@ async function repairProposalResponse(
     maxTokens: 3600,
   }, 1);
 
+  observer?.recordSpan({
+    spanType: 'llm_turn',
+    name: 'copilot_repair_proposal_json',
+    status: 'ok',
+    durationMs: Date.now() - repairStartedAt,
+    outputPreview: repaired.slice(0, 200),
+  });
+
   const extracted = extractJsonObject(repaired);
   if (!extracted) {
     return null;
@@ -1113,14 +1124,23 @@ async function generateProposalResponse(
   projectSnapshot: ProjectSnapshot,
   messages: AgentMessageRecord[],
   skills: AgentSkillRecord[],
-  userPrompt: string
+  userPrompt: string,
+  observer?: AgentRunObserver,
 ): Promise<GeneratedProposalResponse> {
+  const proposalStartedAt = Date.now();
   const raw = await generateTextWithRetry(aiConfig, {
     system: buildSystemPrompt(skills),
     prompt: buildUserPrompt(projectSnapshot, messages, skills, userPrompt),
     temperature: 0.35,
     maxTokens: 3600,
   }, 2);
+  observer?.recordSpan({
+    spanType: 'llm_turn',
+    name: 'copilot_generate_proposal',
+    status: 'ok',
+    durationMs: Date.now() - proposalStartedAt,
+    outputPreview: raw.slice(0, 200),
+  });
 
   const trimmedRaw = raw.trim();
   const createFallback = (reason: string): GeneratedProposalResponse => ({
@@ -1143,7 +1163,7 @@ async function generateProposalResponse(
 
   const extractedJson = extractJsonObject(raw);
   if (!extractedJson) {
-    const repaired = await repairProposalResponse(aiConfig, raw);
+    const repaired = await repairProposalResponse(aiConfig, raw, observer);
     if (repaired) {
       return {
         response: repaired,
@@ -1159,7 +1179,7 @@ async function generateProposalResponse(
   try {
     parsedJson = JSON.parse(extractedJson);
   } catch {
-    const repaired = await repairProposalResponse(aiConfig, raw);
+    const repaired = await repairProposalResponse(aiConfig, raw, observer);
     if (repaired) {
       return {
         response: repaired,
@@ -1173,7 +1193,7 @@ async function generateProposalResponse(
 
   const normalized = normalizeProposalResponse(parsedJson);
   if (!normalized) {
-    const repaired = await repairProposalResponse(aiConfig, raw);
+    const repaired = await repairProposalResponse(aiConfig, raw, observer);
     if (repaired) {
       return {
         response: repaired,
@@ -1589,13 +1609,40 @@ export async function sendCopilotMessage(params: {
       : '本轮未启用任何额外 skill，按通用项目 Copilot 策略执行。',
   });
 
-  const generated = await generateProposalResponse(
-    aiConfig as AIConfig,
-    projectSnapshot,
-    [...existingMessages, userMessage],
-    enabledSkills,
-    trimmedContent,
-  );
+  const runStartedAt = Date.now();
+  const observer = aiConfig
+    ? startAgentRun({
+        projectId: session.projectId,
+        taskType: 'copilot_chat',
+        runtime: 'direct_text',
+        provider: aiConfig.provider,
+        model: aiConfig.model,
+        db,
+      })
+    : undefined;
+
+  let generated: GeneratedProposalResponse;
+  try {
+    generated = await generateProposalResponse(
+      aiConfig as AIConfig,
+      projectSnapshot,
+      [...existingMessages, userMessage],
+      enabledSkills,
+      trimmedContent,
+      observer,
+    );
+    observer?.finish({
+      status: 'completed',
+      durationMs: Date.now() - runStartedAt,
+    });
+  } catch (err) {
+    observer?.finish({
+      status: 'failed',
+      durationMs: Date.now() - runStartedAt,
+      errorMessage: (err as Error).message,
+    });
+    throw err;
+  }
   const response = generated.response;
 
   for (const trace of response.trace.slice(0, 6)) {
@@ -1694,7 +1741,18 @@ export async function streamCopilotMessage(params: {
     await emit({ type: 'message', message: traceMessage });
   }
 
+  const streamRunStartedAt = Date.now();
+  const streamObserver = startAgentRun({
+    projectId: session.projectId,
+    taskType: 'copilot_chat',
+    runtime: 'direct_text',
+    provider: aiConfig.provider,
+    model: aiConfig.model,
+    db,
+  });
+
   let streamedAssistantContent = '';
+  const streamPhaseStartedAt = Date.now();
   try {
     streamedAssistantContent = await generateTextStreamCollect(aiConfig, {
       system: buildStreamingAnalysisSystemPrompt(enabledSkills),
@@ -1705,7 +1763,21 @@ export async function streamCopilotMessage(params: {
       if (!chunk) return;
       await emit({ type: 'assistant_delta', delta: chunk });
     });
+    streamObserver.recordSpan({
+      spanType: 'llm_turn',
+      name: 'copilot_stream_analysis',
+      status: 'ok',
+      durationMs: Date.now() - streamPhaseStartedAt,
+      outputPreview: streamedAssistantContent.slice(0, 200),
+    });
   } catch (error) {
+    streamObserver.recordSpan({
+      spanType: 'llm_turn',
+      name: 'copilot_stream_analysis',
+      status: 'error',
+      durationMs: Date.now() - streamPhaseStartedAt,
+      errorMessage: (error as Error).message,
+    });
     const fallbackTrace = await insertMessage(db, session.id, 'trace', '实时分析降级', {
       title: '实时分析降级',
       detail: `流式答复失败，已切换到标准提案模式：${(error as Error).message}`,
@@ -1713,13 +1785,28 @@ export async function streamCopilotMessage(params: {
     await emit({ type: 'message', message: fallbackTrace });
   }
 
-  const generated = await generateProposalResponse(
-    aiConfig,
-    projectSnapshot,
-    [...existingMessages, userMessage],
-    enabledSkills,
-    trimmedContent,
-  );
+  let generated: GeneratedProposalResponse;
+  try {
+    generated = await generateProposalResponse(
+      aiConfig,
+      projectSnapshot,
+      [...existingMessages, userMessage],
+      enabledSkills,
+      trimmedContent,
+      streamObserver,
+    );
+    streamObserver.finish({
+      status: 'completed',
+      durationMs: Date.now() - streamRunStartedAt,
+    });
+  } catch (err) {
+    streamObserver.finish({
+      status: 'failed',
+      durationMs: Date.now() - streamRunStartedAt,
+      errorMessage: (err as Error).message,
+    });
+    throw err;
+  }
   const response = generated.response;
 
   const assistantContent = streamedAssistantContent.trim()

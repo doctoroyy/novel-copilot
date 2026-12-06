@@ -4,6 +4,7 @@ import {
   Inbox,
   BookOpen,
   BarChart3,
+  BookMarked,
   Settings,
   Moon,
   Sun,
@@ -21,10 +22,15 @@ import { SettingsDialog } from '@/components/SettingsDialog';
 import { StoryVaultView } from '@/components/views/StoryVaultView';
 import { ObservabilityView } from '@/components/views/ObservabilityView';
 import { PipelineBoardView } from './PipelineBoardView';
-import { ChapterInspectSheet } from './ChapterInspectSheet';
+import { ChapterInspectSheet, type InspectSheetTab } from './ChapterInspectSheet';
+import { OutlineDrawer } from './OutlineDrawer';
 import {
   approvePipelineChapter,
+  dismissPlotForkDecision,
+  dispatchChiefEditorMission,
   fetchPipelineBoard,
+  proposePlotForkDecision,
+  resolvePlotForkDecision,
   type PipelineBoardData,
 } from '@/lib/pipelineApi';
 import { fetchGenreTemplates, type GenreTemplate } from '@/lib/api';
@@ -69,8 +75,13 @@ function StudioShellInner() {
   const [board, setBoard] = useState<PipelineBoardData | null>(null);
   const [boardLoading, setBoardLoading] = useState(false);
   const [inspectChapter, setInspectChapter] = useState<number | null>(null);
+  const [inspectTab, setInspectTab] = useState<InspectSheetTab>('prose');
+  const [outlineOpen, setOutlineOpen] = useState(false);
   const [missionInput, setMissionInput] = useState('');
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [proposingFork, setProposingFork] = useState(false);
+  const [resolvingDecisionId, setResolvingDecisionId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   // New project dialog state
   const [newName, setNewName] = useState('');
@@ -78,6 +89,11 @@ function StudioShellInner() {
   const [newChapters, setNewChapters] = useState('200');
   const [newMinWords, setNewMinWords] = useState('2500');
   const [genreTemplates, setGenreTemplates] = useState<GenreTemplate[]>([]);
+
+  const openInspectSheet = useCallback((chapterIndex: number, tab: InspectSheetTab = 'prose') => {
+    setInspectTab(tab);
+    setInspectChapter(chapterIndex);
+  }, []);
 
   // Auto-select first project when none selected
   useEffect(() => {
@@ -121,51 +137,147 @@ function StudioShellInner() {
     return () => clearInterval(timer);
   }, [generationState.isGenerating, selectedProject?.id, loadBoard]);
 
-  // Auto-dismiss error toast
+  // Auto-dismiss error & notice toast
   useEffect(() => {
     if (!error) return;
     const t = setTimeout(() => setError(null), 5000);
     return () => clearTimeout(t);
   }, [error, setError]);
 
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 3800);
+    return () => clearTimeout(t);
+  }, [notice]);
+
   const handleDispatchMission = async () => {
     if (!selectedProject) {
       setShowNewProjectDialog(true);
       return;
     }
-    if (!isConfigured) {
-      setShowSettingsDialog(true);
-      setError('请先在模型设置中配置 AI 服务商（支持 Claude / OpenAI / DeepSeek / 本地 Ollama）');
-      return;
-    }
 
     const text = missionInput.trim();
-    // Parse simple chief-editor directives: outline vs N chapters
-    if (/大纲|卷纲|outline/i.test(text)) {
-      await handleGenerateOutline(
-        String(selectedProject.state.totalChapters || 100),
-        String(Math.max(10, Math.round((selectedProject.state.totalChapters || 100) * 0.25))),
-        String(selectedProject.state.minChapterWords || 2500),
-        text,
-      );
-      setMissionInput('');
-      return;
-    }
 
-    const countMatch = text.match(/(\d+)\s*章/);
-    const count = countMatch ? Math.min(10, Math.max(1, Number(countMatch[1]))) : 1;
-    await handleGenerateChapters(String(count));
-    setMissionInput('');
-    void loadBoard();
+    try {
+      const dispatched = await dispatchChiefEditorMission(selectedProject.id, text);
+      setMissionInput('');
+
+      if (dispatched.action === 'propose_fork') {
+        setNotice(dispatched.message);
+        await loadBoard();
+        return;
+      }
+
+      if (dispatched.action === 'blocked') {
+        setError(dispatched.message);
+        await loadBoard();
+        return;
+      }
+
+      if (dispatched.action === 'outline') {
+        if (!isConfigured) {
+          setShowSettingsDialog(true);
+          setError('请先在模型设置中配置 AI 服务商后再生成全书大纲');
+          return;
+        }
+        await handleGenerateOutline(
+          String(selectedProject.state.totalChapters || 100),
+          String(Math.max(10, Math.round((selectedProject.state.totalChapters || 100) * 0.25))),
+          String(selectedProject.state.minChapterWords || 2500),
+          dispatched.customPrompt || text,
+        );
+        await loadBoard();
+        return;
+      }
+
+      if (dispatched.directiveApplied) {
+        setNotice(dispatched.message);
+        await loadBoard();
+      }
+
+      if (!isConfigured) {
+        setShowSettingsDialog(true);
+        setError(
+          dispatched.directiveApplied
+            ? '已将总编导演指令落库至章节蓝图。配置模型后即可立即启动自主创作。'
+            : '请先在模型设置中配置 AI 服务商（支持 Claude / OpenAI / DeepSeek / 本地 Ollama）',
+        );
+        return;
+      }
+
+      await handleGenerateChapters(
+        String(dispatched.count || 1),
+        dispatched.targetChapter,
+        dispatched.regenerate,
+      );
+      await loadBoard();
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handleApproveFromBoard = async (chapterIndex: number) => {
     if (!selectedProject?.id) return;
     try {
       await approvePipelineChapter(selectedProject.id, chapterIndex);
+      setNotice(`第 ${chapterIndex} 章已批准定稿并同步长期记忆`);
       await loadBoard();
     } catch (err) {
       setError((err as Error).message);
+    }
+  };
+
+  const handleProposeFork = async () => {
+    if (!selectedProject?.id) return;
+    setProposingFork(true);
+    try {
+      const dec = await proposePlotForkDecision(selectedProject.id, {
+        chapterIndex: board?.nextChapterIndex || 1,
+      });
+      setNotice(`已推演「${dec.title}」，请在待拍板区选择方案`);
+      await loadBoard();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setProposingFork(false);
+    }
+  };
+
+  const handleResolveDecision = async (
+    decisionId: string,
+    optionId: string,
+    continueGeneration = true,
+  ) => {
+    if (!selectedProject?.id) return;
+    setResolvingDecisionId(decisionId);
+    try {
+      const res = await resolvePlotForkDecision(selectedProject.id, decisionId, optionId);
+      setNotice(
+        `已拍板「${res.decision.chosenOptionLabel || ''}」，导演指令已自动注入第 ${res.targetChapterIndex ?? board?.nextChapterIndex ?? 1} 章蓝图`,
+      );
+      await loadBoard();
+      if (continueGeneration && isConfigured && !generationState.isGenerating) {
+        await handleGenerateChapters('1', res.targetChapterIndex ?? undefined, false);
+        await loadBoard();
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setResolvingDecisionId(null);
+    }
+  };
+
+  const handleDismissDecision = async (decisionId: string) => {
+    if (!selectedProject?.id) return;
+    setResolvingDecisionId(decisionId);
+    try {
+      await dismissPlotForkDecision(selectedProject.id, decisionId);
+      setNotice('已解除该分叉阻塞，流水线恢复就绪');
+      await loadBoard();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setResolvingDecisionId(null);
     }
   };
 
@@ -194,6 +306,8 @@ function StudioShellInner() {
   const pendingDecisionCount = board?.decisions.length ?? 0;
   const liveTickerText = generationState.isGenerating
     ? `[CH.${String(generationState.currentChapter || board?.nextChapterIndex || 1).padStart(3, '0')}] ${generationState.message || 'Agent 正在执行创作任务…'}`
+    : board?.blockingDecision
+    ? `[BLOCKED CH.${String(board.blockingDecision.chapterIndex || board.nextChapterIndex).padStart(3, '0')}] ${board.blockingDecision.title} · 等待总编拍板`
     : board?.latestRun
     ? `[最近运行] ${board.latestRun.taskType}${board.latestRun.chapterIndex ? ` CH.${String(board.latestRun.chapterIndex).padStart(3, '0')}` : ''} · ${board.latestRun.turns} 轮 · 缓存命中 ${Math.round(board.latestRun.cacheHitRate * 100)}% · $${board.latestRun.estimatedCost.toFixed(4)}`
     : '本地 SQLite 引擎就绪 · 在顶部输入总编指令即可启动自主连载生产';
@@ -231,6 +345,22 @@ function StudioShellInner() {
           {pendingDecisionCount > 0 && (
             <span className="atelier-rail-badge">{pendingDecisionCount}</span>
           )}
+        </button>
+
+        <button
+          type="button"
+          className={`atelier-rail-btn ${outlineOpen ? 'active' : ''}`}
+          onClick={() => {
+            if (!selectedProject) {
+              setShowNewProjectDialog(true);
+              return;
+            }
+            setOutlineOpen(true);
+          }}
+          title="总纲与卷纲抽屉"
+        >
+          <BookMarked className="h-[18px] w-[18px]" strokeWidth={1.7} />
+          <span className="lbl">卷纲</span>
         </button>
 
         <button
@@ -373,7 +503,7 @@ function StudioShellInner() {
               }}
               placeholder={
                 board
-                  ? `下发总编任务（如：推进 2 章，或 生成全书大纲）… 当前下一章：CH.${String(board.nextChapterIndex).padStart(3, '0')}`
+                  ? `下发总编指令（如：推进 2 章并拉高反派压迫感 / 推演第 ${board.nextChapterIndex} 章分叉 / 生成大纲）…`
                   : '创建或选择作品后，在此直接下发总编任务…'
               }
             />
@@ -477,8 +607,13 @@ function StudioShellInner() {
             board ? (
               <PipelineBoardView
                 board={board}
-                onInspectChapter={(idx) => setInspectChapter(idx)}
+                onInspectChapter={(idx, tab) => openInspectSheet(idx, tab)}
                 onApproveChapter={(idx) => void handleApproveFromBoard(idx)}
+                onResolveDecision={(did, oid, cont) => void handleResolveDecision(did, oid, cont)}
+                onDismissDecision={(did) => void handleDismissDecision(did)}
+                onProposeFork={() => void handleProposeFork()}
+                proposingFork={proposingFork}
+                resolvingDecisionId={resolvingDecisionId}
                 onOpenVault={() => setActiveView('vault')}
                 onStartNextChapter={() => void handleDispatchMission()}
               />
@@ -491,9 +626,9 @@ function StudioShellInner() {
           ) : activeView === 'inbox' ? (
             <div className="max-w-4xl space-y-4">
               <div className="flex items-baseline justify-between">
-                <h2 className="text-sm font-bold">总编审批收件箱</h2>
+                <h2 className="atelier-serif text-lg font-bold">总编审批收件箱</h2>
                 <span className="text-xs" style={{ color: 'var(--at-ink-3)' }}>
-                  集中处理待终审章节、质检拦截与 Story Vault 提取提案
+                  集中处理剧情分叉、自愈 Diff 放行与 Story Vault 提取提案
                 </span>
               </div>
               {!board || board.decisions.length === 0 ? (
@@ -508,55 +643,106 @@ function StudioShellInner() {
                   当前审批收件箱已清零，所有章节与设定均已同步。
                 </div>
               ) : (
-                board.decisions.map((dec, i) => (
-                  <div key={dec.id} className={`atelier-decision-card ${dec.severity}`}>
-                    <div className="flex items-center justify-between">
-                      <span className="atelier-serif text-base font-bold">
-                        0{i + 1} · {dec.title}
-                      </span>
-                      <span className="atelier-mono text-[11px] font-semibold" style={{ color: 'var(--at-jade)' }}>
-                        {dec.badge}
-                      </span>
-                    </div>
-                    <p className="text-xs" style={{ color: 'var(--at-ink-2)' }}>{dec.summary}</p>
-                    <div className="flex items-center justify-end gap-2">
-                      {dec.chapterIndex && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => setInspectChapter(dec.chapterIndex!)}
-                            className="rounded-lg px-3 py-1.5 text-xs font-semibold"
-                            style={{
-                              background: 'var(--at-card-subtle)',
-                              border: '1px solid var(--at-border-strong)',
-                            }}
-                          >
-                            打开终审抽屉
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleApproveFromBoard(dec.chapterIndex!)}
-                            className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold text-white"
-                            style={{ background: 'var(--at-jade)' }}
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                            批准定稿
-                          </button>
-                        </>
-                      )}
-                      {dec.kind === 'vault_extract' && (
-                        <button
-                          type="button"
-                          onClick={() => setActiveView('vault')}
-                          className="rounded-lg px-3 py-1.5 text-xs font-semibold text-white"
-                          style={{ background: 'var(--at-ink-1)' }}
+                board.decisions.map((dec, i) => {
+                  const decisionId = dec.decisionId || dec.id;
+                  const isResolving = resolvingDecisionId === decisionId;
+                  return (
+                    <div key={dec.id} className={`atelier-decision-card ${dec.severity}`}>
+                      <div className="flex items-center justify-between">
+                        <span className="atelier-serif text-base font-bold">
+                          0{i + 1} · {dec.title}
+                        </span>
+                        <span
+                          className="atelier-mono text-[11px] font-semibold"
+                          style={{ color: dec.severity === 'red' ? 'var(--at-vermilion)' : 'var(--at-jade)' }}
                         >
-                          前往资料库确认
-                        </button>
+                          {dec.badge}
+                        </span>
+                      </div>
+                      <p className="text-xs" style={{ color: 'var(--at-ink-2)' }}>{dec.summary}</p>
+                      {dec.kind === 'plot_fork' && dec.options?.length ? (
+                        <div className="space-y-2">
+                          <div className="atelier-fork-grid">
+                            {dec.options.map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={isResolving}
+                                onClick={() => void handleResolveDecision(decisionId, opt.id, true)}
+                                className="atelier-fork-opt"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-bold">{opt.label}</span>
+                                  <span className="atelier-mono text-[10px]" style={{ color: 'var(--at-jade)' }}>
+                                    {opt.impactTag}
+                                  </span>
+                                </div>
+                                <p className="text-[11px]" style={{ color: 'var(--at-ink-2)' }}>
+                                  {opt.description}
+                                </p>
+                              </button>
+                            ))}
+                          </div>
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={isResolving}
+                              onClick={() => void handleDismissDecision(decisionId)}
+                              className="text-[11px] hover:underline"
+                              style={{ color: 'var(--at-ink-3)' }}
+                            >
+                              忽略阻塞
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-end gap-2">
+                          {dec.chapterIndex && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openInspectSheet(
+                                    dec.chapterIndex!,
+                                    dec.hasDiff || dec.kind === 'qc_repair' ? 'diff' : 'prose',
+                                  )
+                                }
+                                className="rounded-lg px-3 py-1.5 text-xs font-semibold"
+                                style={{
+                                  background: 'var(--at-card-subtle)',
+                                  border: '1px solid var(--at-border-strong)',
+                                }}
+                              >
+                                {dec.hasDiff ? '审阅自愈 Diff' : '打开终审抽屉'}
+                              </button>
+                              {dec.kind === 'chapter_approval' && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleApproveFromBoard(dec.chapterIndex!)}
+                                  className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold text-white"
+                                  style={{ background: 'var(--at-jade)' }}
+                                >
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  批准定稿
+                                </button>
+                              )}
+                            </>
+                          )}
+                          {dec.kind === 'vault_extract' && (
+                            <button
+                              type="button"
+                              onClick={() => setActiveView('vault')}
+                              className="rounded-lg px-3 py-1.5 text-xs font-semibold text-white"
+                              style={{ background: 'var(--at-ink-1)' }}
+                            >
+                              前往资料库确认
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           ) : activeView === 'vault' ? (
@@ -585,9 +771,38 @@ function StudioShellInner() {
         <ChapterInspectSheet
           projectId={selectedProject.id}
           chapterIndex={inspectChapter}
+          initialTab={inspectTab}
           onClose={() => setInspectChapter(null)}
           onApproved={() => void loadBoard()}
+          onRepaired={() => void loadBoard()}
           onRejectAndRegenerate={(idx) => void handleRejectAndRegenerate(idx)}
+        />
+      )}
+
+      {/* SLIDE-OVER OUTLINE & VOLUMES DRAWER */}
+      {selectedProject && (
+        <OutlineDrawer
+          open={outlineOpen}
+          projectName={selectedProject.name}
+          outline={selectedProject.outline}
+          writtenCount={board?.writtenCount ?? selectedProject.chapters.length}
+          isGenerating={generationState.isGenerating}
+          onClose={() => setOutlineOpen(false)}
+          onInspectChapter={(idx) => openInspectSheet(idx, 'prose')}
+          onGenerateOutline={() => {
+            setOutlineOpen(false);
+            if (!isConfigured) {
+              setShowSettingsDialog(true);
+              setError('请先在模型设置中配置 AI 服务商后再生成大纲');
+              return;
+            }
+            void handleGenerateOutline(
+              String(selectedProject.state.totalChapters || 100),
+              String(Math.max(10, Math.round((selectedProject.state.totalChapters || 100) * 0.25))),
+              String(selectedProject.state.minChapterWords || 2500),
+              '',
+            );
+          }}
         />
       )}
 
@@ -659,7 +874,15 @@ function StudioShellInner() {
         </DialogContent>
       </Dialog>
 
-      {/* ERROR TOAST */}
+      {/* NOTICE & ERROR TOAST */}
+      {notice && !error && (
+        <div
+          className="fixed bottom-12 right-5 z-50 max-w-md rounded-xl px-4 py-3 text-xs font-medium text-white shadow-xl"
+          style={{ background: 'var(--at-jade)' }}
+        >
+          {notice}
+        </div>
+      )}
       {error && (
         <div
           className="fixed bottom-12 right-5 z-50 max-w-md rounded-xl px-4 py-3 text-xs font-medium text-white shadow-xl"

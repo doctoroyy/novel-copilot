@@ -271,14 +271,14 @@ export function StoryVaultView({ projectId }: StoryVaultViewProps) {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-4 overflow-hidden p-4 lg:p-6">
+    <div className="flex h-full min-h-0 flex-col gap-4 overflow-hidden p-2 lg:p-4">
       <div className="flex flex-col gap-3 border-b pb-4 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <div className="mb-2 flex items-center gap-2 text-xs font-medium uppercase text-muted-foreground">
-            <Library className="h-4 w-4 text-primary" />
+            <Library className="h-4 w-4" style={{ color: 'var(--at-vermilion)' }} />
             Story Vault
           </div>
-          <h2 className="text-2xl font-semibold tracking-normal">故事资料库</h2>
+          <h2 className="atelier-serif text-2xl font-bold tracking-normal">故事资料库</h2>
           <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
             人物、地点、势力、规则与伏笔集中管理。生成前可引用，生成后可抽取更新。
           </p>

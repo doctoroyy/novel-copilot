@@ -1,15 +1,21 @@
-import { ShieldCheck, Sparkles, CheckCircle2, ArrowRight } from 'lucide-react';
+import { ShieldCheck, Sparkles, CheckCircle2, ArrowRight, GitBranch, Loader2 } from 'lucide-react';
 import type {
   ChiefEditorDecision,
   PipelineBoardData,
   PipelineChapterCard,
   PipelineStage,
 } from '@/lib/pipelineApi';
+import type { InspectSheetTab } from './ChapterInspectSheet';
 
 interface PipelineBoardViewProps {
   board: PipelineBoardData;
-  onInspectChapter: (chapterIndex: number) => void;
+  onInspectChapter: (chapterIndex: number, initialTab?: InspectSheetTab) => void;
   onApproveChapter: (chapterIndex: number) => void;
+  onResolveDecision: (decisionId: string, optionId: string, continueGeneration?: boolean) => void;
+  onDismissDecision: (decisionId: string) => void;
+  onProposeFork: () => void;
+  proposingFork?: boolean;
+  resolvingDecisionId?: string | null;
   onOpenVault: () => void;
   onStartNextChapter: () => void;
 }
@@ -17,14 +23,21 @@ interface PipelineBoardViewProps {
 const STAGES: Array<{ id: PipelineStage; idx: string; label: string; emptyHint: string }> = [
   { id: 'blueprint', idx: '01', label: '规划与蓝图', emptyHint: '暂无待规划章节\n可从顶部下发大纲或新章任务' },
   { id: 'drafting', idx: '02', label: 'Agent 起草', emptyHint: '当前无运行中起草任务\n在顶部输入指令即可启动' },
-  { id: 'qc', idx: '03', label: '自动质检自愈', emptyHint: '低于 78 分的草稿\n会自动进入此列等待自愈' },
+  { id: 'qc', idx: '03', label: '自动质检自愈', emptyHint: '低于 82 分的草稿\n会自动触发 1 轮高缓存自愈' },
   { id: 'review', idx: '04', label: '待总编验收', emptyHint: '所有已完成章节均已验收' },
   { id: 'committed', idx: '05', label: '已定稿入库', emptyHint: '批准定稿后的章节\n将在此沉淀长期记忆' },
 ];
 
+function toneStyles(tone: string) {
+  if (tone === 'jade') return { bg: 'var(--at-jade-soft)', fg: 'var(--at-jade)' };
+  if (tone === 'red') return { bg: 'var(--at-vermilion-soft)', fg: 'var(--at-vermilion)' };
+  if (tone === 'cobalt') return { bg: 'var(--at-cobalt-soft)', fg: 'var(--at-cobalt)' };
+  return { bg: 'var(--at-amber-soft)', fg: 'var(--at-amber)' };
+}
+
 function ScoreRing({ score }: { score: number }) {
   const dash = Math.round((Math.min(100, Math.max(0, score)) / 100) * 50);
-  const color = score >= 80 ? 'var(--at-jade)' : 'var(--at-vermilion)';
+  const color = score >= 82 ? 'var(--at-jade)' : 'var(--at-vermilion)';
   return (
     <span className="inline-flex items-center gap-1.5 atelier-mono text-[11px] font-bold" style={{ color }}>
       <svg width="16" height="16" viewBox="0 0 20 20">
@@ -49,6 +62,11 @@ export function PipelineBoardView({
   board,
   onInspectChapter,
   onApproveChapter,
+  onResolveDecision,
+  onDismissDecision,
+  onProposeFork,
+  proposingFork,
+  resolvingDecisionId,
   onOpenVault,
   onStartNextChapter,
 }: PipelineBoardViewProps) {
@@ -59,7 +77,7 @@ export function PipelineBoardView({
     return (
       <div
         key={`${card.stage}-${card.chapterIndex}`}
-        onClick={() => onInspectChapter(card.chapterIndex)}
+        onClick={() => onInspectChapter(card.chapterIndex, card.selfRepaired && card.diffBlocksCount ? 'diff' : 'prose')}
         className={`atelier-ch-card ${isRunning ? 'running' : ''} ${isReview ? 'review-ready' : ''}`}
       >
         <div className="flex items-center justify-between gap-2">
@@ -70,7 +88,17 @@ export function PipelineBoardView({
             CH.{String(card.chapterIndex).padStart(3, '0')}
           </span>
           {card.qcScore !== undefined && card.stage !== 'drafting' ? (
-            <ScoreRing score={card.qcScore} />
+            <div className="flex items-center gap-1.5">
+              {card.selfRepaired && card.beforeQcScore != null && (
+                <span
+                  className="atelier-mono text-[10px] px-1.5 py-0.5 rounded"
+                  style={{ background: 'var(--at-jade-soft)', color: 'var(--at-jade)' }}
+                >
+                  {card.beforeQcScore}→{card.qcScore}
+                </span>
+              )}
+              <ScoreRing score={card.qcScore} />
+            </div>
           ) : (
             <span
               className="atelier-mono text-[10px] font-semibold px-2 py-0.5 rounded-full"
@@ -136,7 +164,9 @@ export function PipelineBoardView({
               : '待起草'}
           </span>
           <span>
-            {card.estimatedCost > 0
+            {card.selfRepaired && card.diffBlocksCount
+              ? `Diff ${card.diffBlocksCount}`
+              : card.estimatedCost > 0
               ? `$${card.estimatedCost.toFixed(4)}`
               : card.stage === 'committed'
               ? '记忆已同步'
@@ -147,97 +177,165 @@ export function PipelineBoardView({
     );
   };
 
-  const renderDecision = (dec: ChiefEditorDecision, idx: number) => (
-    <div key={dec.id} className={`atelier-decision-card ${dec.severity}`}>
-      <div
-        className="flex items-center justify-between atelier-mono text-[10px] tracking-widest uppercase"
-        style={{ color: 'var(--at-ink-3)' }}
-      >
-        <span>DECISION 0{idx + 1} · {dec.kind === 'vault_extract' ? 'VAULT 变更' : '终审放行'}</span>
-        <span
-          className="px-2 py-0.5 rounded-full font-semibold"
-          style={{
-            background:
-              dec.severity === 'jade'
-                ? 'var(--at-jade-soft)'
-                : dec.severity === 'amber'
-                ? 'var(--at-amber-soft)'
-                : 'var(--at-vermilion-soft)',
-            color:
-              dec.severity === 'jade'
-                ? 'var(--at-jade)'
-                : dec.severity === 'amber'
-                ? 'var(--at-amber)'
-                : 'var(--at-vermilion)',
-          }}
+  const renderDecision = (dec: ChiefEditorDecision, idx: number) => {
+    const decisionId = dec.decisionId || dec.id;
+    const isResolving = resolvingDecisionId === decisionId;
+
+    return (
+      <div key={dec.id} className={`atelier-decision-card ${dec.severity}`}>
+        <div
+          className="flex items-center justify-between atelier-mono text-[10px] tracking-widest uppercase"
+          style={{ color: 'var(--at-ink-3)' }}
         >
-          {dec.badge}
-        </span>
-      </div>
+          <span>
+            DECISION 0{idx + 1} ·{' '}
+            {dec.kind === 'plot_fork'
+              ? '剧情分叉推演'
+              : dec.kind === 'vault_extract'
+              ? 'VAULT 变更'
+              : dec.kind === 'qc_repair'
+              ? '质检门禁拦截'
+              : '终审放行'}
+          </span>
+          <span
+            className="px-2 py-0.5 rounded-full font-semibold"
+            style={{
+              background:
+                dec.severity === 'jade'
+                  ? 'var(--at-jade-soft)'
+                  : dec.severity === 'amber'
+                  ? 'var(--at-amber-soft)'
+                  : 'var(--at-vermilion-soft)',
+              color:
+                dec.severity === 'jade'
+                  ? 'var(--at-jade)'
+                  : dec.severity === 'amber'
+                  ? 'var(--at-amber)'
+                  : 'var(--at-vermilion)',
+            }}
+          >
+            {dec.badge}
+          </span>
+        </div>
 
-      <div className="atelier-serif text-[15.5px] font-bold" style={{ color: 'var(--at-ink-1)' }}>
-        {dec.title}
-      </div>
+        <div className="atelier-serif text-[15.5px] font-bold" style={{ color: 'var(--at-ink-1)' }}>
+          {dec.title}
+        </div>
 
-      <p className="text-xs leading-relaxed" style={{ color: 'var(--at-ink-2)' }}>
-        {dec.summary}
-      </p>
+        <p className="text-xs leading-relaxed" style={{ color: 'var(--at-ink-2)' }}>
+          {dec.summary}
+        </p>
 
-      <div className="flex items-center justify-between gap-2 pt-1 mt-auto">
-        <span className="atelier-mono text-[10.5px]" style={{ color: 'var(--at-ink-3)' }}>
-          {dec.meta}
-        </span>
-        <div className="flex items-center gap-2">
-          {dec.kind === 'vault_extract' ? (
-            <button
-              type="button"
-              onClick={onOpenVault}
-              className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold"
-              style={{
-                background: 'var(--at-card-subtle)',
-                border: '1px solid var(--at-border-strong)',
-                color: 'var(--at-ink-1)',
-              }}
-            >
-              前往资料库确认 <ArrowRight className="h-3 w-3" />
-            </button>
-          ) : (
-            <>
+        {dec.kind === 'plot_fork' && dec.options && dec.options.length > 0 ? (
+          <div className="space-y-2.5 mt-auto">
+            <div className="atelier-fork-grid">
+              {dec.options.map((opt) => {
+                const tone = toneStyles(opt.impactTone);
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isResolving}
+                    onClick={() => onResolveDecision(decisionId, opt.id, true)}
+                    className="atelier-fork-opt"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold" style={{ color: 'var(--at-ink-1)' }}>
+                        {opt.label}
+                      </span>
+                      <span
+                        className="atelier-mono text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0"
+                        style={{ background: tone.bg, color: tone.fg }}
+                      >
+                        {opt.impactTag}
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-relaxed" style={{ color: 'var(--at-ink-2)' }}>
+                      {opt.description}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center justify-between pt-0.5">
+              <span className="atelier-mono text-[10.5px]" style={{ color: 'var(--at-ink-3)' }}>
+                {isResolving ? '正在注入蓝图并解阻…' : dec.meta}
+              </span>
               <button
                 type="button"
-                onClick={() => dec.chapterIndex && onInspectChapter(dec.chapterIndex)}
-                className="rounded-lg px-2.5 py-1.5 text-xs font-semibold"
-                style={{
-                  background: 'var(--at-card-subtle)',
-                  border: '1px solid var(--at-border-strong)',
-                  color: 'var(--at-ink-1)',
-                }}
+                disabled={isResolving}
+                onClick={() => onDismissDecision(decisionId)}
+                className="text-[11px] hover:underline"
+                style={{ color: 'var(--at-ink-3)' }}
               >
-                审阅正文
+                暂不采用并解除阻塞
               </button>
-              {dec.kind === 'chapter_approval' && dec.chapterIndex && (
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2 pt-1 mt-auto">
+            <span className="atelier-mono text-[10.5px]" style={{ color: 'var(--at-ink-3)' }}>
+              {dec.meta}
+            </span>
+            <div className="flex items-center gap-2">
+              {dec.kind === 'vault_extract' ? (
                 <button
                   type="button"
-                  onClick={() => onApproveChapter(dec.chapterIndex!)}
-                  className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold text-white"
-                  style={{ background: 'var(--at-jade)' }}
+                  onClick={onOpenVault}
+                  className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                  style={{
+                    background: 'var(--at-card-subtle)',
+                    border: '1px solid var(--at-border-strong)',
+                    color: 'var(--at-ink-1)',
+                  }}
                 >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  批准定稿
+                  前往资料库确认 <ArrowRight className="h-3 w-3" />
                 </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      dec.chapterIndex &&
+                      onInspectChapter(
+                        dec.chapterIndex,
+                        dec.hasDiff || dec.kind === 'qc_repair' ? 'diff' : 'prose',
+                      )
+                    }
+                    className="rounded-lg px-2.5 py-1.5 text-xs font-semibold"
+                    style={{
+                      background: 'var(--at-card-subtle)',
+                      border: '1px solid var(--at-border-strong)',
+                      color: 'var(--at-ink-1)',
+                    }}
+                  >
+                    {dec.hasDiff ? '审阅 Diff' : dec.kind === 'qc_repair' ? '查看并自愈' : '审阅正文'}
+                  </button>
+                  {dec.kind === 'chapter_approval' && dec.chapterIndex && (
+                    <button
+                      type="button"
+                      onClick={() => onApproveChapter(dec.chapterIndex!)}
+                      className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold text-white"
+                      style={{ background: 'var(--at-jade)' }}
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      批准定稿
+                    </button>
+                  )}
+                </>
               )}
-            </>
-          )}
-        </div>
+            </div>
+          </div>
+        )}
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="flex flex-col gap-5 flex-1 min-h-0">
       {/* Section 1: Chief Editor Decisions */}
       <section>
-        <div className="flex items-baseline justify-between mb-3">
+        <div className="flex items-baseline justify-between gap-3 mb-3 flex-wrap">
           <div className="flex items-center gap-2.5">
             <h2 className="text-[13.5px] font-bold" style={{ color: 'var(--at-ink-1)' }}>
               待总编拍板
@@ -255,6 +353,21 @@ export function PipelineBoardView({
               你只做方向决策与终审验收，其余环节由 Agent 自主推进
             </span>
           </div>
+
+          <button
+            type="button"
+            disabled={proposingFork}
+            onClick={onProposeFork}
+            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition-opacity hover:opacity-85 disabled:opacity-50"
+            style={{
+              background: 'var(--at-card)',
+              border: '1px solid var(--at-border-strong)',
+              color: 'var(--at-ink-1)',
+            }}
+          >
+            {proposingFork ? <Loader2 className="h-3 w-3 animate-spin" /> : <GitBranch className="h-3 w-3" />}
+            推演第 {board.nextChapterIndex} 章分叉
+          </button>
         </div>
 
         {board.decisions.length > 0 ? (
@@ -298,15 +411,27 @@ export function PipelineBoardView({
             <span
               className="atelier-mono text-[10.5px] font-semibold px-2.5 py-0.5 rounded-full"
               style={{
-                background: board.activeTask ? 'var(--at-cobalt-soft)' : 'var(--at-card-subtle)',
-                color: board.activeTask ? 'var(--at-cobalt)' : 'var(--at-ink-2)',
+                background: board.blockingDecision
+                  ? 'var(--at-vermilion-soft)'
+                  : board.activeTask
+                  ? 'var(--at-cobalt-soft)'
+                  : 'var(--at-card-subtle)',
+                color: board.blockingDecision
+                  ? 'var(--at-vermilion)'
+                  : board.activeTask
+                  ? 'var(--at-cobalt)'
+                  : 'var(--at-ink-2)',
               }}
             >
-              {board.activeTask ? 'Agent 自主运转中' : '就绪待命'}
+              {board.blockingDecision
+                ? '分叉阻塞等待拍板'
+                : board.activeTask
+                ? 'Agent 自主运转中'
+                : '就绪待命'}
             </span>
           </div>
           <span className="text-xs hidden lg:inline" style={{ color: 'var(--at-ink-3)' }}>
-            点击任意章节卡滑出「总编终审抽屉」查看正文、上下文包与 Span 轨迹
+            点击任意章节卡片滑出「总编终审抽屉」查看正文、自愈 Diff、8 维质检与 Span 轨迹
           </span>
         </div>
 

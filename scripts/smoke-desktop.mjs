@@ -303,6 +303,87 @@ async function main() {
     }
     log(`Observability ok: runs=${obsSumJson.summary.totalRuns}, successRate=${obsSumJson.summary.successRate}, cacheHit=${obsSumJson.summary.avgCacheHitRate}`);
 
+    // P0/P1: Chief Editor Pipeline Board, Dispatch, Plot Fork Decision, Inspect, Approve & Reject
+    const boardRes1 = await fetch(`${BASE}/api/pipeline/${created.project.id}/board`);
+    const boardJson1 = await boardRes1.json();
+    if (!boardRes1.ok || !boardJson1.success || !boardJson1.board?.lanes?.blueprint) {
+      throw new Error(`pipeline board 异常: ${JSON.stringify(boardJson1).slice(0, 400)}`);
+    }
+    log(`Pipeline board ok: nextChapter=${boardJson1.board.nextChapterIndex}`);
+
+    const dispatchRes = await fetch(`${BASE}/api/pipeline/${created.project.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: '第1章拉高反派压迫感并留悬念钩子' }),
+    });
+    const dispatchJson = await dispatchRes.json();
+    if (!dispatchRes.ok || !dispatchJson.success || dispatchJson.action !== 'generate_chapters' || !dispatchJson.directiveApplied) {
+      throw new Error(`pipeline dispatch 异常: ${JSON.stringify(dispatchJson)}`);
+    }
+    log('Pipeline dispatch directive ok');
+
+    const forkRes = await fetch(`${BASE}/api/pipeline/${created.project.id}/decisions/propose`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chapterIndex: 1, useAi: false }),
+    });
+    const forkJson = await forkRes.json();
+    if (!forkRes.ok || !forkJson.success || !forkJson.decision?.id || forkJson.decision.options?.length !== 2) {
+      throw new Error(`decisions/propose 异常: ${JSON.stringify(forkJson)}`);
+    }
+    log(`Plot fork proposed: ${forkJson.decision.id}`);
+
+    const boardRes2 = await fetch(`${BASE}/api/pipeline/${created.project.id}/board`);
+    const boardJson2 = await boardRes2.json();
+    if (!boardRes2.ok || boardJson2.board?.blockingDecision?.id !== forkJson.decision.id) {
+      throw new Error(`blockingDecision 未体现在 board 中: ${JSON.stringify(boardJson2.board?.blockingDecision)}`);
+    }
+
+    const resolveRes = await fetch(`${BASE}/api/pipeline/${created.project.id}/decisions/${forkJson.decision.id}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ optionId: forkJson.decision.options[0].id, note: '冒烟验证拍板' }),
+    });
+    const resolveJson = await resolveRes.json();
+    if (!resolveRes.ok || !resolveJson.success || resolveJson.decision?.status !== 'resolved') {
+      throw new Error(`decision resolve 异常: ${JSON.stringify(resolveJson)}`);
+    }
+
+    const boardRes3 = await fetch(`${BASE}/api/pipeline/${created.project.id}/board`);
+    const boardJson3 = await boardRes3.json();
+    if (!boardRes3.ok || boardJson3.board?.blockingDecision !== null) {
+      throw new Error(`decision resolve 后仍存在阻塞: ${JSON.stringify(boardJson3.board?.blockingDecision)}`);
+    }
+    log('Plot fork resolve & unblock ok');
+
+    const inspectRes = await fetch(`${BASE}/api/pipeline/${created.project.id}/chapters/1/inspect`);
+    const inspectJson = await inspectRes.json();
+    if (
+      !inspectRes.ok
+      || !inspectJson.success
+      || !inspectJson.inspection?.blueprint?.authorNotes?.includes('拉高反派压迫感')
+      || !inspectJson.inspection?.blueprint?.authorNotes?.includes('总编拍板')
+    ) {
+      throw new Error(`chapter inspect 蓝图注入验证失败: ${JSON.stringify(inspectJson).slice(0, 500)}`);
+    }
+
+    const approveRes = await fetch(`${BASE}/api/pipeline/${created.project.id}/chapters/1/approve`, { method: 'POST' });
+    const approveJson = await approveRes.json();
+    if (!approveRes.ok || !approveJson.success) {
+      throw new Error(`chapter approve 失败: ${JSON.stringify(approveJson)}`);
+    }
+
+    const rejectRes = await fetch(`${BASE}/api/pipeline/${created.project.id}/chapters/1/reject`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note: '冒烟测试打回重修' }),
+    });
+    const rejectJson = await rejectRes.json();
+    if (!rejectRes.ok || !rejectJson.success || rejectJson.blueprint?.status !== 'ready') {
+      throw new Error(`chapter reject 失败: ${JSON.stringify(rejectJson)}`);
+    }
+    log('Pipeline inspect/approve/reject ok');
+
     const delRes = await fetch(`${BASE}/api/projects/${created.project.id}`, {
       method: 'DELETE',
     });

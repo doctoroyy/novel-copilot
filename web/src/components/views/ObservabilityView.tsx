@@ -114,12 +114,12 @@ export function ObservabilityView({ projectId }: ObservabilityViewProps) {
   };
 
   return (
-    <div className="p-4 lg:p-6 max-w-7xl mx-auto space-y-5">
+    <div className="p-2 lg:p-4 max-w-7xl mx-auto space-y-5 w-full">
       {/* Top Header & Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
-            <Activity className="h-5 w-5 text-primary" />
+          <h1 className="atelier-serif text-xl font-bold tracking-tight flex items-center gap-2">
+            <Activity className="h-5 w-5" style={{ color: 'var(--at-jade)' }} />
             Agent 观测与评测台
           </h1>
           <p className="text-xs text-muted-foreground mt-0.5">

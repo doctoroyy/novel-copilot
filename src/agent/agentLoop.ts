@@ -13,6 +13,10 @@ export interface AgentLoopOptions {
   maxIterations?: number;
   /** 首轮用户任务消息；缺省时使用通用章节写作指令 */
   initialUserMessage?: string;
+  /** 可选续写消息前缀（用于自愈轮复用既有对话并命中 Prompt Cache） */
+  initialMessages?: AgentMessage[];
+  /** LLM Span 名称前缀（默认 'turn'） */
+  spanNamePrefix?: string;
   /** 可选观测器：自动记录每轮 LLM 调用与工具调用 Span */
   observer?: AgentRunObserver;
 }
@@ -34,10 +38,13 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentRunR
     executor,
     maxIterations = 15,
     initialUserMessage = '请根据当前任务上下文创作本章。先按需读取资料，完成后调用 submit_proposal 提交提案。',
+    initialMessages,
+    spanNamePrefix = 'turn',
     observer,
   } = options;
 
   const messages: AgentMessage[] = [
+    ...(initialMessages ? [...initialMessages] : []),
     {
       role: 'user',
       content: initialUserMessage,
@@ -73,7 +80,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentRunR
 
       observer?.recordSpan({
         spanType: 'llm_turn',
-        name: `turn_${iterations}`,
+        name: `${spanNamePrefix}_${iterations}`,
         status: 'ok',
         inputTokens: response.usage.inputTokens,
         outputTokens: response.usage.outputTokens,
@@ -190,7 +197,7 @@ export async function runAgentLoop(options: AgentLoopOptions): Promise<AgentRunR
       const errMsg = error.message || String(error);
       observer?.recordSpan({
         spanType: 'llm_turn',
-        name: `turn_${iterations}`,
+        name: `${spanNamePrefix}_${iterations}`,
         status: 'error',
         durationMs: Date.now() - turnStartedAt,
         errorMessage: errMsg,

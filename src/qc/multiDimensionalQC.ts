@@ -80,6 +80,19 @@ export type QCResult = {
     structure: number;   // 结构完整性得分
   };
 
+  /** 8 维启发式细分得分（供前端总编抽屉展示） */
+  heuristicDimensions?: Record<string, { score: number; reason: string }>;
+  /** 启发式门禁失败项 */
+  gateFailures?: string[];
+  /** 是否触发过自动自愈 */
+  selfRepaired?: boolean;
+  /** 自愈前初评分数 */
+  beforeScore?: number;
+  /** 自愈后复评分数 */
+  afterScore?: number;
+  /** 关联的自愈修订 ID */
+  revisionId?: string;
+
   /** 检测时间戳 */
   timestamp: string;
 };
