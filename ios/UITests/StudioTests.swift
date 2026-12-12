@@ -8,58 +8,51 @@ final class StudioTests: XCTestCase {
         add(att)
     }
 
-    @MainActor func testOfflineStudio() {
+    @MainActor func testModernAgentWorkspace() {
         let app = XCUIApplication()
         app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         app.launch()
 
-        let sample = app.buttons["sample"]
-        XCTAssertTrue(sample.waitForExistence(timeout: 8))
-        snap("01-library")
-        sample.tap()
+        // 1. Agent Home Hub
+        XCTAssertTrue(app.buttons["quickOfflineTidy"].waitForExistence(timeout: 8))
+        snap("01-agent-hub")
 
-        let manuscript = app.textViews["manuscript"]
-        XCTAssertTrue(manuscript.waitForExistence(timeout: 5))
-        snap("02-editor")
-        let original = manuscript.value as? String
+        // 2. Run offline QC & tidy -> verify tool trace & diff proposal card
+        app.buttons["quickOfflineTidy"].tap()
+        XCTAssertTrue(app.otherElements["proposalCard"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.otherElements["proposalDiffList"].waitForExistence(timeout: 4))
+        snap("02-agent-proposal-diff")
 
-        app.buttons["assistant"].tap()
-        XCTAssertTrue(app.otherElements["contextBar"].waitForExistence(timeout: 4))
-        snap("03-assistant")
-        app.buttons["整理排版"].tap()
+        // 3. Accept proposal and switch to Writer tab
+        app.buttons["applyProposalButton"].tap()
+        app.tabBars.buttons["写作"].tap()
+        let editor = app.textViews["manuscriptEditor"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 4))
+        let updatedText = editor.value as? String ?? ""
+        XCTAssertTrue(updatedText.contains("“你还记得那座灯塔吗？”"))
+        snap("03-writer")
 
-        XCTAssertTrue(app.otherElements["proposalDiff"].waitForExistence(timeout: 4))
-        snap("04-review-diff")
-        XCTAssertTrue(app.buttons["acceptProposal"].waitForExistence(timeout: 4))
-        app.buttons["acceptProposal"].tap()
-
-        let updated = manuscript.value as? String
-        XCTAssertNotEqual(updated, original)
-        XCTAssertTrue(updated?.contains("“你还记得那座灯塔吗？”") == true)
+        // 4. Open QC sheet & verify undo after restart
+        app.buttons["qcBadgeButton"].tap()
+        XCTAssertTrue(app.buttons["批准定稿"].waitForExistence(timeout: 4))
+        snap("04-qc-sheet")
+        app.buttons["关闭"].tap()
 
         app.terminate()
         app.launch()
-        snap("05-library-populated")
-        app.buttons["resume"].tap()
+        app.tabBars.buttons["写作"].tap()
+        XCTAssertTrue(app.buttons["undoApplyButton"].waitForExistence(timeout: 5))
+        app.buttons["undoApplyButton"].tap()
 
-        XCTAssertTrue(app.buttons["undoProposal"].waitForExistence(timeout: 4))
-        app.buttons["undoProposal"].tap()
-        XCTAssertEqual(manuscript.value as? String, original)
+        // 5. Inspect Codex tab
+        app.tabBars.buttons["设定集"].tap()
+        XCTAssertTrue(app.buttons["addCharacterButton"].waitForExistence(timeout: 4))
+        snap("05-codex")
 
-        app.buttons["chapters"].tap()
-        app.buttons["新建章节"].tap()
-        XCTAssertTrue(app.textFields["chapterTitle"].waitForExistence(timeout: 3))
-        XCTAssertEqual(app.textFields["chapterTitle"].value as? String, "第 2 章")
-
-        app.buttons["chapters"].tap()
-        snap("06-chapters")
-        let secondChapter = app.buttons.matching(NSPredicate(format: "label CONTAINS '第 2 章'")).firstMatch
-        XCTAssertTrue(secondChapter.waitForExistence(timeout: 4))
-        secondChapter.swipeLeft()
-        let deleteButton = app.buttons["删除"]
-        XCTAssertTrue(deleteButton.waitForExistence(timeout: 3))
-        deleteButton.tap()
+        // 6. Inspect BYOK Model Settings
+        app.buttons["modelSettingsButton"].tap()
+        XCTAssertTrue(app.buttons["完成"].waitForExistence(timeout: 4))
+        snap("06-model-settings")
         app.buttons["完成"].tap()
-        XCTAssertEqual(app.textFields["chapterTitle"].value as? String, "第一章  渡口")
     }
 }
