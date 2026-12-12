@@ -9,6 +9,7 @@ on:
       - .github/workflows/build-mobile-packages.yml
       - package.json
       - scripts/**
+      - ios/**
       - mobile/**
 
 permissions:
@@ -128,33 +129,8 @@ jobs:
           echo "Skipping iOS build because required signing secrets are not set."
           echo "Required secrets: IOS_CERT_BASE64, IOS_CERT_PASSWORD, IOS_PROVISION_PROFILE_BASE64, IOS_TEAM_ID, IOS_KEYCHAIN_PASSWORD."
 
-      - name: Setup pnpm
-        if: ${{ steps.ios_secrets.outputs.ready == 'true' }}
-        uses: pnpm/action-setup@v4
-        with:
-          version: "9"
-
-      - name: Setup Node.js
-        if: ${{ steps.ios_secrets.outputs.ready == 'true' }}
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            mobile/pnpm-lock.yaml
-
-      - name: Install root dependencies
-        if: ${{ steps.ios_secrets.outputs.ready == 'true' }}
-        run: pnpm install --frozen-lockfile
-
-      - name: Install mobile dependencies
-        if: ${{ steps.ios_secrets.outputs.ready == 'true' }}
-        run: pnpm -C mobile install --frozen-lockfile
-
-      - name: Install CocoaPods dependencies
-        if: ${{ steps.ios_secrets.outputs.ready == 'true' }}
-        run: cd mobile/ios && pod install
+      - name: Run Swift core unit tests
+        run: cd ios && swift test
 
       - name: Configure signing assets
         if: ${{ steps.ios_secrets.outputs.ready == 'true' }}
@@ -209,7 +185,7 @@ jobs:
           SIGNING_STYLE="manual" \
           CODE_SIGN_IDENTITY="$CODE_SIGN_IDENTITY" \
           PROVISIONING_PROFILE_SPECIFIER="${{ steps.signing.outputs.profile_name }}" \
-          pnpm mobile:ios:package
+          bash ./scripts/ios-package.sh
 
           IPA_PATH="$(ls -t /tmp/NovelCopilot-export-*/NovelCopilot.ipa 2>/dev/null | head -n 1)"
           test -f "$IPA_PATH"

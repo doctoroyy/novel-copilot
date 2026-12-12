@@ -3,18 +3,17 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-MOBILE_DIR="$ROOT_DIR/mobile"
-IOS_DIR="$MOBILE_DIR/ios"
+IOS_DIR="$ROOT_DIR/ios"
 
-TEAM_ID="${TEAM_ID:-227UGFU7Z8}"
+TEAM_ID="${TEAM_ID:-JM3HNWA799}"
 BUNDLE_ID="${BUNDLE_ID:-com.xiaoyu.novelcopilot.mobile}"
 SCHEME="${SCHEME:-NovelCopilot}"
-WORKSPACE_PATH="$IOS_DIR/${SCHEME}.xcworkspace"
+PROJECT_PATH="$IOS_DIR/${SCHEME}.xcodeproj"
 CONFIGURATION="${CONFIGURATION:-Release}"
 METHOD="${METHOD:-debugging}"
 DEVICE_ID="${DEVICE_ID:-}"
 SIGNING_STYLE="${SIGNING_STYLE:-automatic}" # automatic | manual
-CODE_SIGN_IDENTITY="${CODE_SIGN_IDENTITY:-Apple Development}"
+CODE_SIGN_IDENTITY="${CODE_SIGN_IDENTITY:-}"
 PROVISIONING_PROFILE_SPECIFIER="${PROVISIONING_PROFILE_SPECIFIER:-}"
 
 DO_INSTALL="false"
@@ -30,14 +29,18 @@ for arg in "$@"; do
   esac
 done
 
-if [[ ! -d "$MOBILE_DIR" ]]; then
-  echo "[error] mobile project not found: $MOBILE_DIR" >&2
+if [[ ! -d "$IOS_DIR" ]]; then
+  echo "[error] native iOS project directory not found: $IOS_DIR" >&2
   exit 1
 fi
 
-if [[ ! -d "$WORKSPACE_PATH" ]]; then
-  echo "[error] iOS workspace not found: $WORKSPACE_PATH" >&2
-  exit 1
+if [[ ! -d "$PROJECT_PATH" ]]; then
+  if command -v xcodegen >/dev/null 2>&1; then
+    (cd "$IOS_DIR" && xcodegen generate)
+  else
+    echo "[error] iOS project not found: $PROJECT_PATH (install xcodegen or commit NovelCopilot.xcodeproj)" >&2
+    exit 1
+  fi
 fi
 
 if [[ "$SIGNING_STYLE" != "automatic" && "$SIGNING_STYLE" != "manual" ]]; then
@@ -85,7 +88,7 @@ fi
 
 echo "[info] archive with team=${TEAM_ID}, bundle=${BUNDLE_ID}, signing=${SIGNING_STYLE}"
 ARCHIVE_ARGS=(
-  -workspace "$WORKSPACE_PATH"
+  -project "$PROJECT_PATH"
   -scheme "$SCHEME"
   -configuration "$CONFIGURATION"
   -destination "generic/platform=iOS"

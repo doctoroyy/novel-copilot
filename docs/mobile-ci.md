@@ -12,8 +12,10 @@ It builds and publishes:
 
 ## Trigger
 
-- Push to `main` (when files under `mobile/`, `scripts/`, `package.json`, or workflow file change)
+- Push to `main` (when files under `ios/`, `mobile/`, `scripts/`, `package.json`, or workflow file change)
 - Manual run from GitHub Actions (`workflow_dispatch`)
+
+> Note: iOS builds directly from the native local-first SwiftUI project in `ios/NovelCopilot.xcodeproj` (no Node/CocoaPods needed on macOS CI). Android continues to build from `mobile/`.
 
 ## Outputs
 

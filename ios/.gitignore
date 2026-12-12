@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+.metrics/
+target/
+xcuserdata/
+*.xcuserstate
