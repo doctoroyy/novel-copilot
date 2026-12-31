@@ -1,9 +1,68 @@
 import { Hono } from 'hono';
 import type { Env } from '../worker.js';
 import { signToken, hashPassword, verifyPassword, authMiddleware, getJwtSecret } from '../middleware/authMiddleware.js';
+import { sendVerificationCodeEmail } from '../services/emailService.js';
 
 export const authRoutes = new Hono<{ Bindings: Env }>();
-const DEFAULT_APP_ORIGIN = 'https://novel-copilot.doctoroyy.workers.dev';
+
+const DEFAULT_APP_ORIGIN = 'https://novel-copilot.doctoroyy.net';
+const CODE_COOLDOWN_MS = 60 * 1000;
+const CODE_TTL_MS = 10 * 60 * 1000;
+const MAX_CODE_ATTEMPTS = 5;
+const MAX_DAILY_EMAIL_SENDS = 10;
+const MAX_DAILY_IP_SENDS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const OAUTH_STATE_COOKIE = 'nc_oauth_state';
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function normalizeEmail(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized || normalized.length > 254 || !EMAIL_REGEX.test(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
+export function generateSixDigitCode(): string {
+  const buf = new Uint32Array(1);
+  // Rejection sampling to avoid modulo bias
+  const limit = 4294000000;
+  let value = limit;
+  while (value >= limit) {
+    crypto.getRandomValues(buf);
+    value = buf[0];
+  }
+  return String(value % 1000000).padStart(6, '0');
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function hashVerificationCode(code: string, salt: string): Promise<string> {
+  const data = new TextEncoder().encode(`${salt}:${code}`);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+export function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function getClientIp(c: any): string {
+  const cfIp = c.req.header('CF-Connecting-IP')?.trim();
+  if (cfIp) return cfIp;
+  const xff = c.req.header('X-Forwarded-For')?.split(',')[0]?.trim();
+  if (xff) return xff;
+  return 'unknown';
+}
 
 function getRequestOrigin(c: any): string {
   try {
@@ -16,54 +75,306 @@ function getRequestOrigin(c: any): string {
 function normalizeAppOrigin(value: string | null | undefined): string | null {
   if (!value) return null;
   try {
-    return new URL(value).origin;
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
   } catch {
     return null;
   }
 }
 
-// Register (open registration — invitation codes removed)
+function parseCookie(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(str: string): Uint8Array {
+  let padded = str.replace(/-/g, '+').replace(/_/g, '/');
+  while (padded.length % 4) padded += '=';
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+interface OAuthStatePayload {
+  nonce: string;
+  origin: string;
+  exp: number;
+}
+
+export async function signOAuthState(payload: OAuthStatePayload, secret: string): Promise<string> {
+  const encoded = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(encoded));
+  return `${encoded}.${bytesToBase64Url(new Uint8Array(sig))}`;
+}
+
+export async function verifyOAuthState(state: string, secret: string): Promise<OAuthStatePayload | null> {
+  try {
+    const [encoded, sig] = state.split('.');
+    if (!encoded || !sig) return null;
+    const key = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const valid = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      base64UrlToBytes(sig),
+      new TextEncoder().encode(encoded)
+    );
+    if (!valid) return null;
+    const parsed = JSON.parse(new TextDecoder().decode(base64UrlToBytes(encoded))) as OAuthStatePayload;
+    if (!parsed?.nonce || !parsed?.origin || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// Send email verification code for registration
+authRoutes.post('/send-code', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({})) as { email?: string; purpose?: string };
+    const email = normalizeEmail(body.email);
+
+    if (!email) {
+      return c.json({ success: false, error: '请输入有效的邮箱地址' }, 400);
+    }
+
+    // Check if email is already registered
+    const existingEmail = await c.env.DB.prepare(
+      'SELECT id FROM users WHERE LOWER(email) = ?'
+    ).bind(email).first();
+
+    if (existingEmail) {
+      return c.json({ success: false, error: '该邮箱已注册，请直接登录' }, 400);
+    }
+
+    const now = Date.now();
+    const clientIp = getClientIp(c);
+
+    // Rate limit 1: 60s cooldown per email
+    const latest = await c.env.DB.prepare(
+      `SELECT created_at FROM email_verification_codes
+       WHERE email = ? AND purpose = 'register'
+       ORDER BY created_at DESC LIMIT 1`
+    ).bind(email).first<{ created_at: number }>();
+
+    if (latest && now - latest.created_at < CODE_COOLDOWN_MS) {
+      const retryAfter = Math.ceil((CODE_COOLDOWN_MS - (now - latest.created_at)) / 1000);
+      return c.json({
+        success: false,
+        error: `发送过于频繁，请 ${retryAfter} 秒后再试`,
+        retryAfter,
+      }, 429);
+    }
+
+    // Rate limit 2: daily cap per email
+    const emailDaily = await c.env.DB.prepare(
+      `SELECT COUNT(*) as count FROM email_verification_codes
+       WHERE email = ? AND created_at > ?`
+    ).bind(email, now - DAY_MS).first<{ count: number }>();
+
+    if ((emailDaily?.count ?? 0) >= MAX_DAILY_EMAIL_SENDS) {
+      return c.json({
+        success: false,
+        error: '今日该邮箱验证码发送次数已达上限，请明天再试',
+      }, 429);
+    }
+
+    // Rate limit 3: daily cap per IP
+    if (clientIp !== 'unknown') {
+      const ipDaily = await c.env.DB.prepare(
+        `SELECT COUNT(*) as count FROM email_verification_codes
+         WHERE request_ip = ? AND created_at > ?`
+      ).bind(clientIp, now - DAY_MS).first<{ count: number }>();
+
+      if ((ipDaily?.count ?? 0) >= MAX_DAILY_IP_SENDS) {
+        return c.json({
+          success: false,
+          error: '当前网络发送验证码过于频繁，请稍后再试',
+        }, 429);
+      }
+    }
+
+    const codeId = crypto.randomUUID();
+    const code = generateSixDigitCode();
+    const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+    const codeHash = await hashVerificationCode(code, salt);
+    const expiresAt = now + CODE_TTL_MS;
+
+    await c.env.DB.prepare(
+      `INSERT INTO email_verification_codes
+        (id, email, purpose, code_hash, salt, request_ip, attempts, max_attempts, expires_at, created_at)
+       VALUES (?, ?, 'register', ?, ?, ?, 0, ?, ?, ?)`
+    ).bind(codeId, email, codeHash, salt, clientIp, MAX_CODE_ATTEMPTS, expiresAt, now).run();
+
+    const sendResult = await sendVerificationCodeEmail(c.env, email, code, Math.round(CODE_TTL_MS / 60000));
+    if (!sendResult.ok) {
+      // Roll back the code record so user is not penalized with cooldown after a delivery failure
+      await c.env.DB.prepare('DELETE FROM email_verification_codes WHERE id = ?').bind(codeId).run();
+      console.error('Send verification email failed:', sendResult.code, sendResult.error);
+      return c.json({
+        success: false,
+        error: sendResult.error || '验证码发送失败，请稍后重试',
+      }, 502);
+    }
+
+    return c.json({
+      success: true,
+      expiresInSeconds: Math.round(CODE_TTL_MS / 1000),
+      cooldownSeconds: Math.round(CODE_COOLDOWN_MS / 1000),
+    });
+  } catch (error) {
+    console.error('Send code error:', error);
+    return c.json({ success: false, error: '验证码发送失败，请稍后重试' }, 500);
+  }
+});
+
+// Register (requires verified email code)
 authRoutes.post('/register', async (c) => {
   try {
-    const { username, password } = await c.req.json();
-    const normalizedUsername = typeof username === 'string' ? username.trim() : '';
+    const body = await c.req.json().catch(() => ({})) as {
+      username?: string;
+      email?: string;
+      code?: string;
+      password?: string;
+    };
 
-    // Validate input
-    if (!normalizedUsername || !password) {
-      return c.json({ success: false, error: '请填写完整信息' }, 400);
+    const normalizedUsername = typeof body.username === 'string' ? body.username.trim() : '';
+    const email = normalizeEmail(body.email);
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!normalizedUsername || !email || !code || !password) {
+      return c.json({ success: false, error: '请填写完整的用户名、邮箱、验证码和密码' }, 400);
     }
 
     if (normalizedUsername.length < 2 || normalizedUsername.length > 20) {
       return c.json({ success: false, error: '用户名长度需要 2-20 个字符' }, 400);
     }
 
+    if (!/^\d{6}$/.test(code)) {
+      return c.json({ success: false, error: '请输入 6 位数字验证码' }, 400);
+    }
+
     if (password.length < 6) {
       return c.json({ success: false, error: '密码至少需要 6 个字符' }, 400);
     }
 
-    // Check if username exists
-    const existingUser = await c.env.DB.prepare(`
-      SELECT id FROM users WHERE username = ?
-    `).bind(normalizedUsername).first();
+    // Check if username or email exists
+    const existingUser = await c.env.DB.prepare(
+      'SELECT id FROM users WHERE username = ?'
+    ).bind(normalizedUsername).first();
 
     if (existingUser) {
       return c.json({ success: false, error: '用户名已存在' }, 400);
+    }
+
+    const existingEmail = await c.env.DB.prepare(
+      'SELECT id FROM users WHERE LOWER(email) = ?'
+    ).bind(email).first();
+
+    if (existingEmail) {
+      return c.json({ success: false, error: '该邮箱已注册，请直接登录' }, 400);
+    }
+
+    // Verify latest unconsumed code for this email
+    const now = Date.now();
+    const record = await c.env.DB.prepare(
+      `SELECT id, code_hash, salt, attempts, max_attempts, expires_at
+       FROM email_verification_codes
+       WHERE email = ? AND purpose = 'register' AND consumed_at IS NULL
+       ORDER BY created_at DESC LIMIT 1`
+    ).bind(email).first<{
+      id: string;
+      code_hash: string;
+      salt: string;
+      attempts: number;
+      max_attempts: number;
+      expires_at: number;
+    }>();
+
+    if (!record || record.expires_at < now) {
+      return c.json({ success: false, error: '验证码无效或已过期，请重新获取' }, 400);
+    }
+
+    if (record.attempts >= record.max_attempts) {
+      return c.json({ success: false, error: '验证码错误次数过多，请重新获取' }, 429);
+    }
+
+    const expectedHash = await hashVerificationCode(code, record.salt);
+    if (!constantTimeEqual(expectedHash, record.code_hash)) {
+      const nextAttempts = record.attempts + 1;
+      await c.env.DB.prepare(
+        'UPDATE email_verification_codes SET attempts = ? WHERE id = ?'
+      ).bind(nextAttempts, record.id).run();
+
+      const remaining = record.max_attempts - nextAttempts;
+      if (remaining <= 0) {
+        return c.json({ success: false, error: '验证码错误次数过多，请重新获取' }, 429);
+      }
+      return c.json({ success: false, error: `验证码错误，还可重试 ${remaining} 次` }, 400);
+    }
+
+    // Atomically mark code consumed to prevent replay
+    const consumeRes = await c.env.DB.prepare(
+      'UPDATE email_verification_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL'
+    ).bind(now, record.id).run();
+
+    if (!consumeRes.meta?.changes) {
+      return c.json({ success: false, error: '验证码已使用，请重新获取' }, 400);
     }
 
     // Create user
     const userId = crypto.randomUUID();
     const passwordHash = await hashPassword(password);
 
-    await c.env.DB.prepare(`
-      INSERT INTO users (id, username, password_hash) VALUES (?, ?, ?)
-    `).bind(userId, normalizedUsername, passwordHash).run();
+    await c.env.DB.prepare(
+      `INSERT INTO users (id, username, email, email_verified_at, password_hash)
+       VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?)`
+    ).bind(userId, normalizedUsername, email, passwordHash).run();
 
     // Generate token
     const token = await signToken({ userId, username: normalizedUsername }, getJwtSecret(c.env));
 
     return c.json({
       success: true,
-      user: { id: userId, username: normalizedUsername },
+      user: {
+        id: userId,
+        username: normalizedUsername,
+        email,
+        role: 'user',
+        allowCustomProvider: true,
+      },
       token,
     });
   } catch (error) {
@@ -72,26 +383,37 @@ authRoutes.post('/register', async (c) => {
   }
 });
 
-// Login
+// Login (supports existing username OR email)
 authRoutes.post('/login', async (c) => {
   try {
     const { username, password } = await c.req.json();
+    const identifier = typeof username === 'string' ? username.trim() : '';
 
-    if (!username || !password) {
-      return c.json({ success: false, error: '请填写用户名和密码' }, 400);
+    if (!identifier || !password) {
+      return c.json({ success: false, error: '请填写用户名/邮箱和密码' }, 400);
     }
 
-    // Find user
+    // Find user by username or email
     const user = await c.env.DB.prepare(`
-      SELECT id, username, password_hash, role FROM users WHERE username = ?
-    `).bind(username).first();
+      SELECT id, username, email, password_hash, role
+      FROM users
+      WHERE username = ? OR LOWER(email) = LOWER(?)
+      LIMIT 1
+    `).bind(identifier, identifier).first() as any;
 
     if (!user) {
       return c.json({ success: false, error: '用户名或密码错误' }, 401);
     }
 
+    if (typeof user.password_hash === 'string' && user.password_hash.startsWith('oauth:')) {
+      return c.json({
+        success: false,
+        error: '该账号使用 Google 登录，请点击上方「使用 Google 账号登录」',
+      }, 401);
+    }
+
     // Verify password
-    const isValid = await verifyPassword(password, (user as any).password_hash);
+    const isValid = await verifyPassword(password, user.password_hash);
 
     if (!isValid) {
       return c.json({ success: false, error: '用户名或密码错误' }, 401);
@@ -99,21 +421,22 @@ authRoutes.post('/login', async (c) => {
 
     // Update last login
     await c.env.DB.prepare(`
-      UPDATE users SET last_login_at = (unixepoch() * 1000) WHERE id = ?
-    `).bind((user as any).id).run();
+      UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).bind(user.id).run();
 
     // Generate token
     const token = await signToken({
-      userId: (user as any).id,
-      username: (user as any).username,
+      userId: user.id,
+      username: user.username,
     }, getJwtSecret(c.env));
 
     return c.json({
       success: true,
       user: {
-        id: (user as any).id,
-        username: (user as any).username,
-        role: (user as any).role || 'user',
+        id: user.id,
+        username: user.username,
+        email: user.email || undefined,
+        role: user.role || 'user',
         allowCustomProvider: true,
       },
       token,
@@ -134,7 +457,8 @@ authRoutes.get('/me', authMiddleware(), async (c) => {
 
   // Get full user info from DB
   const dbUser = await c.env.DB.prepare(`
-    SELECT id, username, role, credit_balance, vip_type, level, created_at, last_login_at FROM users WHERE id = ?
+    SELECT id, username, email, avatar_url, email_verified_at, role, credit_balance, vip_type, level, created_at, last_login_at
+    FROM users WHERE id = ?
   `).bind(user.userId).first();
 
   if (!dbUser) {
@@ -146,6 +470,9 @@ authRoutes.get('/me', authMiddleware(), async (c) => {
     user: {
       id: (dbUser as any).id,
       username: (dbUser as any).username,
+      email: (dbUser as any).email || undefined,
+      avatarUrl: (dbUser as any).avatar_url || undefined,
+      emailVerified: Boolean((dbUser as any).email_verified_at),
       role: (dbUser as any).role || 'user',
       creditBalance: (dbUser as any).credit_balance ?? 150,
       allowCustomProvider: true,
@@ -162,39 +489,52 @@ authRoutes.post('/logout', async (c) => {
   return c.json({ success: true });
 });
 
-// Check if any users exist (for first-time setup)
+// Auth status & feature flags
 authRoutes.get('/status', async (c) => {
   const result = await c.env.DB.prepare(`SELECT COUNT(*) as count FROM users`).first();
-  const hasUsers = (result as any)?.count > 0;
+  const hasUsers = ((result as any)?.count ?? 0) > 0;
+  const googleEnabled = Boolean(c.env.GOOGLE_CLIENT_ID?.trim() && c.env.GOOGLE_CLIENT_SECRET?.trim());
 
   return c.json({
     success: true,
     hasUsers,
+    googleEnabled,
+    emailVerificationRequired: true,
   });
 });
 
 // Google OAuth - Redirect to Google
 authRoutes.get('/google', async (c) => {
-  // @ts-ignore - environment variable
-  const clientId = c.env.GOOGLE_CLIENT_ID;
-  if (!clientId) {
-    return c.json({ success: false, error: 'Google OAuth not configured' }, 500);
+  const clientId = c.env.GOOGLE_CLIENT_ID?.trim();
+  const clientSecret = c.env.GOOGLE_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) {
+    return c.json({ success: false, error: 'Google 登录尚未配置' }, 503);
   }
 
   const origin = getRequestOrigin(c);
   const redirectUri = `${origin}/api/auth/google/callback`;
+  const nonce = crypto.randomUUID();
+  const state = await signOAuthState(
+    { nonce, origin, exp: Date.now() + OAUTH_STATE_TTL_MS },
+    getJwtSecret(c.env)
+  );
 
   const params = new URLSearchParams({
     client_id: clientId,
     redirect_uri: redirectUri,
     response_type: 'code',
     scope: 'openid email profile',
-    access_type: 'offline',
-    prompt: 'consent',
-    state: origin, // Pass origin as state to use in callback
+    access_type: 'online',
+    prompt: 'select_account',
+    state,
   });
 
   const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+  const secureFlag = origin.startsWith('https://') ? '; Secure' : '';
+  c.header(
+    'Set-Cookie',
+    `${OAUTH_STATE_COOKIE}=${encodeURIComponent(nonce)}; Path=/api/auth/google; HttpOnly; SameSite=Lax; Max-Age=600${secureFlag}`
+  );
 
   return c.redirect(authUrl);
 });
@@ -202,27 +542,39 @@ authRoutes.get('/google', async (c) => {
 // Google OAuth - Callback
 authRoutes.get('/google/callback', async (c) => {
   const code = c.req.query('code');
-  const state = c.req.query('state'); // This is the origin we passed
+  const state = c.req.query('state');
   const error = c.req.query('error');
   const requestOrigin = getRequestOrigin(c);
-  const appOrigin = normalizeAppOrigin(state) || requestOrigin;
+  const secureFlag = requestOrigin.startsWith('https://') ? '; Secure' : '';
+  const clearCookie = `${OAUTH_STATE_COOKIE}=; Path=/api/auth/google; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`;
+
+  const redirectWithError = (origin: string, codeStr: string) => {
+    c.header('Set-Cookie', clearCookie);
+    return c.redirect(`${origin}/login?error=${encodeURIComponent(codeStr)}`);
+  };
 
   if (error) {
-    return c.redirect(`${appOrigin}/login?error=${encodeURIComponent(error)}`);
+    return redirectWithError(requestOrigin, error);
   }
 
-  if (!code) {
-    return c.redirect(`${appOrigin}/login?error=missing_code`);
+  if (!code || !state) {
+    return redirectWithError(requestOrigin, 'missing_code');
   }
+
+  const verifiedState = await verifyOAuthState(state, getJwtSecret(c.env));
+  const cookieNonce = parseCookie(c.req.header('Cookie'), OAUTH_STATE_COOKIE);
+  if (!verifiedState || !cookieNonce || !constantTimeEqual(cookieNonce, verifiedState.nonce)) {
+    return redirectWithError(requestOrigin, 'invalid_state');
+  }
+
+  const appOrigin = normalizeAppOrigin(verifiedState.origin) || requestOrigin;
 
   try {
-    // @ts-ignore - environment variables
-    const clientId = c.env.GOOGLE_CLIENT_ID;
-    // @ts-ignore
-    const clientSecret = c.env.GOOGLE_CLIENT_SECRET;
+    const clientId = c.env.GOOGLE_CLIENT_ID?.trim();
+    const clientSecret = c.env.GOOGLE_CLIENT_SECRET?.trim();
 
     if (!clientId || !clientSecret) {
-      return c.redirect(`${appOrigin}/login?error=oauth_not_configured`);
+      return redirectWithError(appOrigin, 'oauth_not_configured');
     }
 
     const redirectUri = `${requestOrigin}/api/auth/google/callback`;
@@ -240,61 +592,89 @@ authRoutes.get('/google/callback', async (c) => {
       }),
     });
 
-    const tokenData = await tokenResponse.json() as any;
+    const tokenData = await tokenResponse.json() as { access_token?: string; error?: string };
 
-    if (tokenData.error) {
-      console.error('Token exchange error:', tokenData);
-      return c.redirect(`${appOrigin}/login?error=token_exchange_failed`);
+    if (!tokenResponse.ok || tokenData.error || !tokenData.access_token) {
+      console.error('Token exchange error:', tokenData.error || tokenResponse.status);
+      return redirectWithError(appOrigin, 'token_exchange_failed');
     }
 
-    // Get user info from Google
-    const userInfoResponse = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+    // Get OIDC user info from Google (includes email_verified)
+    const userInfoResponse = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
     });
 
+    if (!userInfoResponse.ok) {
+      return redirectWithError(appOrigin, 'oauth_failed');
+    }
+
     const googleUser = await userInfoResponse.json() as {
-      id: string;
-      email: string;
-      name: string;
-      picture: string;
+      sub?: string;
+      id?: string;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+      picture?: string;
     };
+
+    const googleId = googleUser.sub || googleUser.id;
+    const googleEmail = normalizeEmail(googleUser.email);
+
+    if (!googleId || !googleEmail) {
+      return redirectWithError(appOrigin, 'oauth_failed');
+    }
+
+    if (googleUser.email_verified !== true) {
+      return redirectWithError(appOrigin, 'email_not_verified');
+    }
 
     // Check if user exists by google_id
     let user = await c.env.DB.prepare(`
       SELECT id, username, role FROM users WHERE google_id = ?
-    `).bind(googleUser.id).first() as any;
+    `).bind(googleId).first() as { id: string; username: string; role?: string } | null;
 
     if (!user) {
-      // Check if email already exists (link accounts)
+      // Check if verified email already exists (link accounts)
       user = await c.env.DB.prepare(`
-        SELECT id, username, role FROM users WHERE email = ?
-      `).bind(googleUser.email).first() as any;
+        SELECT id, username, role FROM users WHERE LOWER(email) = ?
+      `).bind(googleEmail).first() as { id: string; username: string; role?: string } | null;
 
       if (user) {
-        // Link Google account to existing user
         await c.env.DB.prepare(`
-          UPDATE users SET google_id = ?, avatar_url = ? WHERE id = ?
-        `).bind(googleUser.id, googleUser.picture, user.id).run();
+          UPDATE users
+          SET google_id = ?,
+              avatar_url = COALESCE(?, avatar_url),
+              email_verified_at = COALESCE(email_verified_at, CURRENT_TIMESTAMP)
+          WHERE id = ?
+        `).bind(googleId, googleUser.picture || null, user.id).run();
       } else {
-        // Create new user
+        // Create new user with non-null unusable password_hash placeholder
         const userId = crypto.randomUUID();
-        const username = googleUser.name || googleUser.email.split('@')[0];
+        const rawBaseName = (googleUser.name || googleEmail.split('@')[0] || 'user').trim();
+        const baseName = rawBaseName.slice(0, 16) || 'user';
 
-        // Ensure unique username
-        let finalUsername = username;
+        let finalUsername = baseName;
         let counter = 1;
         while (true) {
           const existing = await c.env.DB.prepare(`
             SELECT id FROM users WHERE username = ?
           `).bind(finalUsername).first();
           if (!existing) break;
-          finalUsername = `${username}${counter++}`;
+          finalUsername = `${baseName.slice(0, 15)}${counter++}`;
         }
 
+        const oauthPasswordSentinel = `oauth:google:${crypto.randomUUID()}`;
         await c.env.DB.prepare(`
-          INSERT INTO users (id, username, google_id, email, avatar_url, role)
-          VALUES (?, ?, ?, ?, ?, 'user')
-        `).bind(userId, finalUsername, googleUser.id, googleUser.email, googleUser.picture).run();
+          INSERT INTO users (id, username, password_hash, google_id, email, email_verified_at, avatar_url, role)
+          VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, 'user')
+        `).bind(
+          userId,
+          finalUsername,
+          oauthPasswordSentinel,
+          googleId,
+          googleEmail,
+          googleUser.picture || null
+        ).run();
 
         user = { id: userId, username: finalUsername, role: 'user' };
       }
@@ -302,7 +682,7 @@ authRoutes.get('/google/callback', async (c) => {
 
     // Update last login
     await c.env.DB.prepare(`
-      UPDATE users SET last_login_at = (unixepoch() * 1000) WHERE id = ?
+      UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?
     `).bind(user.id).run();
 
     // Generate JWT token
@@ -311,10 +691,10 @@ authRoutes.get('/google/callback', async (c) => {
       username: user.username,
     }, getJwtSecret(c.env));
 
-    // Redirect to frontend with token
-    return c.redirect(`${appOrigin}/login?token=${token}&username=${encodeURIComponent(user.username)}&role=${user.role || 'user'}`);
+    c.header('Set-Cookie', clearCookie);
+    return c.redirect(`${appOrigin}/login?token=${encodeURIComponent(token)}&username=${encodeURIComponent(user.username)}&role=${encodeURIComponent(user.role || 'user')}`);
   } catch (error) {
     console.error('Google OAuth callback error:', error);
-    return c.redirect(`${appOrigin}/login?error=oauth_failed`);
+    return redirectWithError(appOrigin, 'oauth_failed');
   }
 });
