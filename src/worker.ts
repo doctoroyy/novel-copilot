@@ -14,6 +14,7 @@ import { creditRoutes } from './routes/credit.js';
 import { agentRoutes } from './routes/agent.js';
 import { qcRoutes } from './routes/qc.js';
 import { authMiddleware, optionalAuthMiddleware } from './middleware/authMiddleware.js';
+import { emailBindingMiddleware } from './middleware/emailBinding.js';
 
 export interface SendEmailBinding {
   send(message: {
@@ -48,6 +49,9 @@ const app = new Hono<{ Bindings: Env }>();
 
 // Middleware
 app.use('*', cors());
+
+// Require existing accounts to verify an email before using application APIs.
+app.use('/api/*', emailBindingMiddleware);
 
 // Auth routes (no auth required)
 app.route('/api/auth', authRoutes);

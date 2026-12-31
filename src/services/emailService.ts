@@ -15,15 +15,18 @@ export async function sendVerificationCodeEmail(
   env: Pick<Env, 'EMAIL' | 'EMAIL_FROM' | 'EMAIL_FROM_NAME' | 'RESEND_API_KEY'>,
   toEmail: string,
   code: string,
-  expiresMinutes = 10
+  expiresMinutes = 10,
+  purpose: 'register' | 'bind' = 'register'
 ): Promise<SendVerificationEmailResult> {
   const fromEmail = env.EMAIL_FROM?.trim() || DEFAULT_EMAIL_FROM;
   const fromName = env.EMAIL_FROM_NAME?.trim() || DEFAULT_EMAIL_FROM_NAME;
-  const subject = `【Novel Copilot】注册验证码：${code}`;
+  const action = purpose === 'bind' ? '绑定邮箱' : '注册';
+  const actionText = purpose === 'bind' ? '为 Novel Copilot 账号绑定邮箱' : '注册 Novel Copilot 账号';
+  const subject = `【Novel Copilot】${action}验证码：${code}`;
   const text = [
     '你好，',
     '',
-    `你正在注册 Novel Copilot 账号，本次邮箱验证码为：${code}`,
+    `你正在${actionText}，本次邮箱验证码为：${code}`,
     '',
     `验证码在 ${expiresMinutes} 分钟内有效，请勿泄露给他人。`,
     '如果这不是你的操作，请忽略此邮件。',
@@ -35,9 +38,9 @@ export async function sendVerificationCodeEmail(
 <html lang="zh-CN">
 <body style="margin:0;padding:24px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif;color:#0f172a;">
   <div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:32px;">
-    <h2 style="margin:0 0 12px;font-size:20px;color:#0f172a;">Novel Copilot 注册验证</h2>
+    <h2 style="margin:0 0 12px;font-size:20px;color:#0f172a;">Novel Copilot ${action}验证</h2>
     <p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#475569;">
-      你好，你正在注册 Novel Copilot 账号，请在页面中输入以下 6 位邮箱验证码：
+      你好，你正在${actionText}，请在页面中输入以下 6 位邮箱验证码：
     </p>
     <div style="margin:0 0 20px;padding:16px;background:#f1f5f9;border-radius:8px;text-align:center;font-size:32px;font-weight:700;letter-spacing:8px;color:#0f172a;">
       ${code}
