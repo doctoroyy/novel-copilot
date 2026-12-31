@@ -33,21 +33,39 @@ declare module 'hono' {
   }
 }
 
-function base64UrlEncode(str: string): string {
-  return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function base64UrlDecode(str: string): string {
-  str = str.replace(/-/g, '+').replace(/_/g, '/');
-  while (str.length % 4) str += '=';
-  return atob(str);
+function base64UrlToBytes(str: string): Uint8Array {
+  let padded = str.replace(/-/g, '+').replace(/_/g, '/');
+  while (padded.length % 4) padded += '=';
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function base64UrlEncodeUtf8(str: string): string {
+  return bytesToBase64Url(new TextEncoder().encode(str));
+}
+
+function base64UrlDecodeUtf8(str: string): string {
+  const bytes = base64UrlToBytes(str);
+  return new TextDecoder().decode(bytes);
 }
 
 export async function signToken(payload: Omit<TokenPayload, 'exp'>, secret: string): Promise<string> {
   const exp = Date.now() + TOKEN_EXPIRY_HOURS * 60 * 60 * 1000;
   const fullPayload: TokenPayload = { ...payload, exp };
 
-  const payloadStr = base64UrlEncode(JSON.stringify(fullPayload));
+  const payloadStr = base64UrlEncodeUtf8(JSON.stringify(fullPayload));
 
   // Create HMAC signature using Web Crypto API
   const encoder = new TextEncoder();
@@ -60,7 +78,7 @@ export async function signToken(payload: Omit<TokenPayload, 'exp'>, secret: stri
   );
 
   const signatureBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(payloadStr));
-  const signature = base64UrlEncode(String.fromCharCode(...new Uint8Array(signatureBuffer)));
+  const signature = bytesToBase64Url(new Uint8Array(signatureBuffer));
 
   return `${payloadStr}.${signature}`;
 }
@@ -79,18 +97,18 @@ export async function verifyToken(token: string, secret: string): Promise<TokenP
       false,
       ['verify']
     );
-    
-    const signatureBytes = Uint8Array.from(base64UrlDecode(signature), c => c.charCodeAt(0));
+
+    const signatureBytes = base64UrlToBytes(signature);
     const isValid = await crypto.subtle.verify('HMAC', key, signatureBytes, encoder.encode(payloadStr));
-    
+
     if (!isValid) return null;
-    
+
     // Parse payload
-    const payload: TokenPayload = JSON.parse(base64UrlDecode(payloadStr));
-    
+    const payload: TokenPayload = JSON.parse(base64UrlDecodeUtf8(payloadStr));
+
     // Check expiration
     if (payload.exp < Date.now()) return null;
-    
+
     return payload;
   } catch {
     return null;
@@ -144,7 +162,7 @@ export function optionalAuthMiddleware() {
     if (authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.substring(7);
       const payload = await verifyToken(token, getJwtSecret(c.env));
-      
+
       if (payload) {
         c.set('user', payload);
         c.set('userId', payload.userId);
@@ -156,7 +174,7 @@ export function optionalAuthMiddleware() {
       c.set('user', null);
       c.set('userId', null);
     }
-    
+
     await next();
   };
 }
@@ -168,7 +186,7 @@ const ITERATIONS = 100000;
 export async function hashPassword(password: string): Promise<string> {
   const salt = crypto.getRandomValues(new Uint8Array(SALT_LENGTH));
   const encoder = new TextEncoder();
-  
+
   const key = await crypto.subtle.importKey(
     'raw',
     encoder.encode(password),
@@ -176,7 +194,7 @@ export async function hashPassword(password: string): Promise<string> {
     false,
     ['deriveBits']
   );
-  
+
   const derivedBits = await crypto.subtle.deriveBits(
     {
       name: 'PBKDF2',
@@ -187,22 +205,23 @@ export async function hashPassword(password: string): Promise<string> {
     key,
     256
   );
-  
+
   const hashArray = new Uint8Array(derivedBits);
   const saltHex = Array.from(salt).map(b => b.toString(16).padStart(2, '0')).join('');
   const hashHex = Array.from(hashArray).map(b => b.toString(16).padStart(2, '0')).join('');
-  
+
   return `${saltHex}:${hashHex}`;
 }
 
 export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
   try {
+    if (!storedHash || storedHash.startsWith('oauth:')) return false;
     const [saltHex, hashHex] = storedHash.split(':');
     if (!saltHex || !hashHex) return false;
-    
+
     const salt = new Uint8Array(saltHex.match(/.{2}/g)!.map(byte => parseInt(byte, 16)));
     const encoder = new TextEncoder();
-    
+
     const key = await crypto.subtle.importKey(
       'raw',
       encoder.encode(password),
@@ -210,7 +229,7 @@ export async function verifyPassword(password: string, storedHash: string): Prom
       false,
       ['deriveBits']
     );
-    
+
     const derivedBits = await crypto.subtle.deriveBits(
       {
         name: 'PBKDF2',
@@ -221,10 +240,10 @@ export async function verifyPassword(password: string, storedHash: string): Prom
       key,
       256
     );
-    
+
     const hashArray = new Uint8Array(derivedBits);
     const newHashHex = Array.from(hashArray).map(b => b.toString(16).padStart(2, '0')).join('');
-    
+
     return newHashHex === hashHex;
   } catch {
     return false;

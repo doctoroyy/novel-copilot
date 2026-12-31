@@ -62,3 +62,7 @@ invocation_logs = true
 
 [observability.traces]
 enabled = true
+
+# Cloudflare Email Sending
+[[send_email]]
+name = "EMAIL"

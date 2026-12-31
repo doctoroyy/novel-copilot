@@ -1,9 +1,9 @@
 import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
 import type { User } from '@/lib/auth';
-import { 
-  login as apiLogin, 
-  register as apiRegister, 
-  logout as apiLogout, 
+import {
+  login as apiLogin,
+  register as apiRegister,
+  logout as apiLogout,
   getCurrentUser,
   isAuthenticated,
 } from '@/lib/auth';
@@ -15,7 +15,7 @@ interface AuthContextType {
   isLoggedIn: boolean;
   refreshUser: () => Promise<boolean>;
   login: (username: string, password: string) => Promise<boolean>;
-  register: (username: string, password: string) => Promise<boolean>;
+  register: (username: string, email: string, code: string, password: string) => Promise<boolean>;
   logout: () => Promise<void>;
   clearError: () => void;
 }
@@ -92,13 +92,15 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
   const register = useCallback(async (
     username: string,
+    email: string,
+    code: string,
     password: string
   ): Promise<boolean> => {
     setError(null);
     setLoading(true);
 
     try {
-      const response = await apiRegister(username, password);
+      const response = await apiRegister(username, email, code, password);
       if (response.success && response.user) {
         setUser(response.user);
         return true;

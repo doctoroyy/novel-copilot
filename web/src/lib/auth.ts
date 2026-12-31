@@ -5,6 +5,9 @@ const API_BASE = '/api';
 export interface User {
   id: string;
   username: string;
+  email?: string;
+  avatarUrl?: string;
+  emailVerified?: boolean;
   role?: string;
   creditBalance?: number;
   allowCustomProvider?: boolean;
@@ -17,6 +20,20 @@ export interface AuthResponse {
   user?: User;
   token?: string;
   error?: string;
+}
+
+export interface SendCodeResponse {
+  success: boolean;
+  expiresInSeconds?: number;
+  cooldownSeconds?: number;
+  retryAfter?: number;
+  error?: string;
+}
+
+export interface AuthStatusResponse {
+  hasUsers: boolean;
+  googleEnabled: boolean;
+  emailVerificationRequired: boolean;
 }
 
 // Token storage key
@@ -49,17 +66,32 @@ export function isAuthenticated(): boolean {
 export function getAuthHeaders(): Record<string, string> {
   const token = getToken();
   const headers: Record<string, string> = {};
-  
+
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
-  
+
   return headers;
 }
 
-// Register
+// Send registration email verification code
+export async function sendVerificationCode(email: string): Promise<SendCodeResponse> {
+  const response = await fetch(`${API_BASE}/auth/send-code`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ email }),
+  });
+
+  return await response.json();
+}
+
+// Register with verified email code
 export async function register(
   username: string,
+  email: string,
+  code: string,
   password: string
 ): Promise<AuthResponse> {
   const response = await fetch(`${API_BASE}/auth/register`, {
@@ -67,7 +99,7 @@ export async function register(
     headers: {
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({ username, email, code, password }),
   });
 
   const data = await response.json();
@@ -79,7 +111,7 @@ export async function register(
   return data;
 }
 
-// Login
+// Login (supports username or email)
 export async function login(
   username: string,
   password: string
@@ -122,7 +154,6 @@ export async function getCurrentUser(): Promise<AuthResponse> {
 // Logout
 export async function logout(): Promise<void> {
   removeToken();
-  // Optionally call server logout endpoint
   try {
     await fetch(`${API_BASE}/auth/logout`, {
       method: 'POST',
@@ -133,13 +164,21 @@ export async function logout(): Promise<void> {
   }
 }
 
-// Check if any users exist (for first-time setup)
-export async function checkAuthStatus(): Promise<{ hasUsers: boolean }> {
+// Check auth status and enabled auth providers
+export async function checkAuthStatus(): Promise<AuthStatusResponse> {
   try {
     const response = await fetch(`${API_BASE}/auth/status`);
     const data = await response.json();
-    return { hasUsers: data.hasUsers || false };
+    return {
+      hasUsers: Boolean(data.hasUsers),
+      googleEnabled: Boolean(data.googleEnabled),
+      emailVerificationRequired: data.emailVerificationRequired !== false,
+    };
   } catch {
-    return { hasUsers: false };
+    return {
+      hasUsers: false,
+      googleEnabled: false,
+      emailVerificationRequired: true,
+    };
   }
 }

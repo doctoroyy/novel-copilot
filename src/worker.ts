@@ -15,12 +15,30 @@ import { agentRoutes } from './routes/agent.js';
 import { qcRoutes } from './routes/qc.js';
 import { authMiddleware, optionalAuthMiddleware } from './middleware/authMiddleware.js';
 
+export interface SendEmailBinding {
+  send(message: {
+    to: string | { email: string; name: string } | Array<string | { email: string; name: string }>;
+    from: string | { email: string; name: string };
+    subject: string;
+    html?: string;
+    text?: string;
+    replyTo?: string | { email: string; name: string };
+    headers?: Record<string, string>;
+  }): Promise<{ messageId?: string } | void>;
+}
+
 export interface Env {
   DB: D1Database;
   ANIME_VIDEOS: R2Bucket;
   GENERATION_QUEUE: Queue<any>;
   FANQIE_BROWSER?: Fetcher;
+  EMAIL?: SendEmailBinding;
+  EMAIL_FROM?: string;
+  EMAIL_FROM_NAME?: string;
+  RESEND_API_KEY?: string;
   JWT_SECRET?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
 }
 
 const EVENTS_STREAM_POLL_INTERVAL_MS = 2000;
