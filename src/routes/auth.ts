@@ -1,7 +1,9 @@
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import type { Env } from '../worker.js';
 import { signToken, hashPassword, verifyPassword, authMiddleware, getJwtSecret } from '../middleware/authMiddleware.js';
 import { sendVerificationCodeEmail } from '../services/emailService.js';
+import { needsEmailBinding } from '../middleware/emailBinding.js';
 
 export const authRoutes = new Hono<{ Bindings: Env }>();
 
@@ -159,32 +161,14 @@ export async function verifyOAuthState(state: string, secret: string): Promise<O
   }
 }
 
-// Send email verification code for registration
-authRoutes.post('/send-code', async (c) => {
-  try {
-    const body = await c.req.json().catch(() => ({})) as { email?: string; purpose?: string };
-    const email = normalizeEmail(body.email);
-
-    if (!email) {
-      return c.json({ success: false, error: '请输入有效的邮箱地址' }, 400);
-    }
-
-    // Check if email is already registered
-    const existingEmail = await c.env.DB.prepare(
-      'SELECT id FROM users WHERE LOWER(email) = ?'
-    ).bind(email).first();
-
-    if (existingEmail) {
-      return c.json({ success: false, error: '该邮箱已注册，请直接登录' }, 400);
-    }
-
+async function issueVerificationCode(c: Context<{ Bindings: Env }>, email: string, purpose: string): Promise<Response | null> {
     const now = Date.now();
     const clientIp = getClientIp(c);
 
     // Rate limit 1: 60s cooldown per email
     const latest = await c.env.DB.prepare(
       `SELECT created_at FROM email_verification_codes
-       WHERE email = ? AND purpose = 'register'
+       WHERE email = ?
        ORDER BY created_at DESC LIMIT 1`
     ).bind(email).first<{ created_at: number }>();
 
@@ -234,10 +218,10 @@ authRoutes.post('/send-code', async (c) => {
     await c.env.DB.prepare(
       `INSERT INTO email_verification_codes
         (id, email, purpose, code_hash, salt, request_ip, attempts, max_attempts, expires_at, created_at)
-       VALUES (?, ?, 'register', ?, ?, ?, 0, ?, ?, ?)`
-    ).bind(codeId, email, codeHash, salt, clientIp, MAX_CODE_ATTEMPTS, expiresAt, now).run();
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+    ).bind(codeId, email, purpose, codeHash, salt, clientIp, MAX_CODE_ATTEMPTS, expiresAt, now).run();
 
-    const sendResult = await sendVerificationCodeEmail(c.env, email, code, Math.round(CODE_TTL_MS / 60000));
+    const sendResult = await sendVerificationCodeEmail(c.env, email, code, Math.round(CODE_TTL_MS / 60000), purpose === 'register' ? 'register' : 'bind');
     if (!sendResult.ok) {
       // Roll back the code record so user is not penalized with cooldown after a delivery failure
       await c.env.DB.prepare('DELETE FROM email_verification_codes WHERE id = ?').bind(codeId).run();
@@ -247,6 +231,76 @@ authRoutes.post('/send-code', async (c) => {
         error: sendResult.error || '验证码发送失败，请稍后重试',
       }, 502);
     }
+
+  return null;
+}
+
+
+async function consumeVerificationCode(c: any, email: string, code: string, purpose: string): Promise<Response | null> {
+  const now = Date.now();
+  const record = await c.env.DB.prepare(
+    `SELECT id, code_hash, salt, attempts, max_attempts, expires_at
+     FROM email_verification_codes
+     WHERE email = ? AND purpose = ? AND consumed_at IS NULL
+     ORDER BY created_at DESC, rowid DESC LIMIT 1`
+  ).bind(email, purpose).first() as {
+    id: string; code_hash: string; salt: string; attempts: number; max_attempts: number; expires_at: number;
+  } | null;
+
+  if (!record || record.expires_at <= now) {
+    return c.json({ success: false, error: '验证码无效或已过期，请重新获取' }, 400);
+  }
+  if (record.attempts >= record.max_attempts) {
+    return c.json({ success: false, error: '验证码错误次数过多，请重新获取' }, 429);
+  }
+
+  // Reserve an attempt atomically so concurrent requests cannot exceed the limit.
+  const reserved = await c.env.DB.prepare(
+    'UPDATE email_verification_codes SET attempts = attempts + 1 WHERE id = ? AND consumed_at IS NULL AND attempts < max_attempts AND expires_at > ? RETURNING attempts'
+  ).bind(record.id, now).first() as { attempts: number } | null;
+  if (!reserved) {
+    return c.json({ success: false, error: '验证码无效或错误次数过多，请重新获取' }, 400);
+  }
+
+  const expectedHash = await hashVerificationCode(code, record.salt);
+  if (!constantTimeEqual(expectedHash, record.code_hash)) {
+    const remaining = record.max_attempts - reserved.attempts;
+    if (remaining <= 0) {
+      return c.json({ success: false, error: '验证码错误次数过多，请重新获取' }, 429);
+    }
+    return c.json({ success: false, error: `验证码错误，还可重试 ${remaining} 次` }, 400);
+  }
+
+  const consumed = await c.env.DB.prepare(
+    'UPDATE email_verification_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL'
+  ).bind(now, record.id).run();
+  if (!consumed.meta?.changes) {
+    return c.json({ success: false, error: '验证码已使用，请重新获取' }, 400);
+  }
+  return null;
+}
+
+// Send email verification code for registration
+authRoutes.post('/send-code', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({})) as { email?: string; purpose?: string };
+    const email = normalizeEmail(body.email);
+
+    if (!email) {
+      return c.json({ success: false, error: '请输入有效的邮箱地址' }, 400);
+    }
+
+    // Check if email is already registered
+    const existingEmail = await c.env.DB.prepare(
+      'SELECT id FROM users WHERE LOWER(email) = ?'
+    ).bind(email).first();
+
+    if (existingEmail) {
+      return c.json({ success: false, error: '该邮箱已注册，请直接登录' }, 400);
+    }
+
+    const sendError = await issueVerificationCode(c, email, 'register');
+    if (sendError) return sendError;
 
     return c.json({
       success: true,
@@ -307,52 +361,8 @@ authRoutes.post('/register', async (c) => {
       return c.json({ success: false, error: '该邮箱已注册，请直接登录' }, 400);
     }
 
-    // Verify latest unconsumed code for this email
-    const now = Date.now();
-    const record = await c.env.DB.prepare(
-      `SELECT id, code_hash, salt, attempts, max_attempts, expires_at
-       FROM email_verification_codes
-       WHERE email = ? AND purpose = 'register' AND consumed_at IS NULL
-       ORDER BY created_at DESC LIMIT 1`
-    ).bind(email).first<{
-      id: string;
-      code_hash: string;
-      salt: string;
-      attempts: number;
-      max_attempts: number;
-      expires_at: number;
-    }>();
-
-    if (!record || record.expires_at < now) {
-      return c.json({ success: false, error: '验证码无效或已过期，请重新获取' }, 400);
-    }
-
-    if (record.attempts >= record.max_attempts) {
-      return c.json({ success: false, error: '验证码错误次数过多，请重新获取' }, 429);
-    }
-
-    const expectedHash = await hashVerificationCode(code, record.salt);
-    if (!constantTimeEqual(expectedHash, record.code_hash)) {
-      const nextAttempts = record.attempts + 1;
-      await c.env.DB.prepare(
-        'UPDATE email_verification_codes SET attempts = ? WHERE id = ?'
-      ).bind(nextAttempts, record.id).run();
-
-      const remaining = record.max_attempts - nextAttempts;
-      if (remaining <= 0) {
-        return c.json({ success: false, error: '验证码错误次数过多，请重新获取' }, 429);
-      }
-      return c.json({ success: false, error: `验证码错误，还可重试 ${remaining} 次` }, 400);
-    }
-
-    // Atomically mark code consumed to prevent replay
-    const consumeRes = await c.env.DB.prepare(
-      'UPDATE email_verification_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL'
-    ).bind(now, record.id).run();
-
-    if (!consumeRes.meta?.changes) {
-      return c.json({ success: false, error: '验证码已使用，请重新获取' }, 400);
-    }
+    const codeError = await consumeVerificationCode(c, email, code, 'register');
+    if (codeError) return codeError;
 
     // Create user
     const userId = crypto.randomUUID();
@@ -372,6 +382,8 @@ authRoutes.post('/register', async (c) => {
         id: userId,
         username: normalizedUsername,
         email,
+        emailVerified: true,
+        needsEmailBinding: false,
         role: 'user',
         allowCustomProvider: true,
       },
@@ -395,7 +407,7 @@ authRoutes.post('/login', async (c) => {
 
     // Find user by username or email
     const user = await c.env.DB.prepare(`
-      SELECT id, username, email, password_hash, role
+      SELECT id, username, email, email_verified_at, password_hash, role
       FROM users
       WHERE username = ? OR LOWER(email) = LOWER(?)
       LIMIT 1
@@ -432,10 +444,13 @@ authRoutes.post('/login', async (c) => {
 
     return c.json({
       success: true,
+      needsEmailBinding: needsEmailBinding(user),
       user: {
         id: user.id,
         username: user.username,
         email: user.email || undefined,
+        emailVerified: !needsEmailBinding(user),
+        needsEmailBinding: needsEmailBinding(user),
         role: user.role || 'user',
         allowCustomProvider: true,
       },
@@ -467,12 +482,14 @@ authRoutes.get('/me', authMiddleware(), async (c) => {
 
   return c.json({
     success: true,
+    needsEmailBinding: needsEmailBinding(dbUser as any),
     user: {
       id: (dbUser as any).id,
       username: (dbUser as any).username,
       email: (dbUser as any).email || undefined,
       avatarUrl: (dbUser as any).avatar_url || undefined,
-      emailVerified: Boolean((dbUser as any).email_verified_at),
+      emailVerified: !needsEmailBinding(dbUser as any),
+      needsEmailBinding: needsEmailBinding(dbUser as any),
       role: (dbUser as any).role || 'user',
       creditBalance: (dbUser as any).credit_balance ?? 150,
       allowCustomProvider: true,
@@ -482,6 +499,110 @@ authRoutes.get('/me', authMiddleware(), async (c) => {
       lastLoginAt: (dbUser as any).last_login_at,
     },
   });
+});
+
+// Bind and verify an email for an existing account.
+authRoutes.post('/bind-email/send-code', authMiddleware(), async (c) => {
+  try {
+    const userId = c.get('user')?.userId;
+    if (!userId) return c.json({ success: false, error: '未登录' }, 401);
+    const body = await c.req.json().catch(() => null) as { email?: string } | null;
+    const email = normalizeEmail(body?.email);
+    if (!email) return c.json({ success: false, error: '请输入有效的邮箱地址' }, 400);
+
+    const user = await c.env.DB.prepare(
+      'SELECT email, email_verified_at FROM users WHERE id = ?'
+    ).bind(userId).first<{ email: string | null; email_verified_at: string | null }>();
+    if (!user) return c.json({ success: false, error: '用户不存在' }, 404);
+    if (!needsEmailBinding(user)) {
+      return c.json({ success: false, code: 'EMAIL_ALREADY_VERIFIED', error: '当前账号已绑定邮箱，无需重复绑定' }, 400);
+    }
+
+    const other = await c.env.DB.prepare(
+      'SELECT id FROM users WHERE LOWER(email) = ? AND id != ?'
+    ).bind(email, userId).first();
+    if (other) {
+      return c.json({ success: false, code: 'EMAIL_ALREADY_USED', error: '该邮箱已被其他账号使用，请更换邮箱' }, 409);
+    }
+
+    const sendError = await issueVerificationCode(c, email, 'bind-email:' + userId);
+    if (sendError) return sendError;
+    return c.json({
+      success: true,
+      expiresInSeconds: Math.round(CODE_TTL_MS / 1000),
+      cooldownSeconds: Math.round(CODE_COOLDOWN_MS / 1000),
+    });
+  } catch (error) {
+    console.error('Bind email send code error:', error);
+    return c.json({ success: false, error: '验证码发送失败，请稍后重试' }, 500);
+  }
+});
+
+authRoutes.post('/bind-email/verify', authMiddleware(), async (c) => {
+  try {
+    const userId = c.get('user')?.userId;
+    if (!userId) return c.json({ success: false, error: '未登录' }, 401);
+    const body = await c.req.json().catch(() => null) as { email?: string; code?: string } | null;
+    const email = normalizeEmail(body?.email);
+    const code = typeof body?.code === 'string' ? body.code.trim() : '';
+    if (!email) return c.json({ success: false, error: '请输入有效的邮箱地址' }, 400);
+    if (!/^\d{6}$/.test(code)) {
+      return c.json({ success: false, error: '请输入 6 位数字验证码' }, 400);
+    }
+
+    const user = await c.env.DB.prepare(
+      'SELECT id, username, email, email_verified_at, role FROM users WHERE id = ?'
+    ).bind(userId).first<{ id: string; username: string; email: string | null; email_verified_at: string | null; role: string | null }>();
+    if (!user) return c.json({ success: false, error: '用户不存在' }, 404);
+
+    const conflict = () => c.json({
+      success: false, code: 'EMAIL_ALREADY_USED', error: '该邮箱已被其他账号使用，请更换邮箱',
+    }, 409);
+    if (!needsEmailBinding(user)) {
+      return c.json({ success: false, code: 'EMAIL_ALREADY_VERIFIED', error: '当前账号已绑定邮箱，无需重复绑定' }, 400);
+    }
+    const other = await c.env.DB.prepare(
+      'SELECT id FROM users WHERE LOWER(email) = ? AND id != ?'
+    ).bind(email, userId).first();
+    if (other) return conflict();
+
+    const codeError = await consumeVerificationCode(c, email, code, 'bind-email:' + userId);
+    if (codeError) return codeError;
+
+    try {
+      const result = await c.env.DB.prepare(
+        `UPDATE users SET email = ?, email_verified_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND (email IS NULL OR TRIM(email) = '' OR email_verified_at IS NULL OR email_verified_at = '')
+           AND NOT EXISTS (SELECT 1 FROM users other WHERE LOWER(other.email) = ? AND other.id != ?)`
+      ).bind(email, userId, email, userId).run();
+      if (!result.meta?.changes) {
+        const used = await c.env.DB.prepare(
+          'SELECT id FROM users WHERE LOWER(email) = ? AND id != ?'
+        ).bind(email, userId).first();
+        if (used) return conflict();
+        return c.json({ success: false, error: '账号状态已变更，请刷新页面后重试' }, 409);
+      }
+    } catch (error) {
+      if (String((error as Error).message).includes('UNIQUE')) return conflict();
+      throw error;
+    }
+
+    return c.json({
+      success: true,
+      needsEmailBinding: false,
+      user: {
+        id: user.id,
+        username: user.username,
+        email,
+        emailVerified: true,
+        needsEmailBinding: false,
+        role: user.role || 'user',
+      },
+    });
+  } catch (error) {
+    console.error('Bind email verify error:', error);
+    return c.json({ success: false, error: '绑定邮箱失败，请稍后重试' }, 500);
+  }
 });
 
 // Logout (client-side, just return success)
@@ -679,6 +800,11 @@ authRoutes.get('/google/callback', async (c) => {
         user = { id: userId, username: finalUsername, role: 'user' };
       }
     }
+
+    // Repair legacy Google identities only when Google confirms the same stored email.
+    await c.env.DB.prepare(
+      'UPDATE users SET email_verified_at = COALESCE(email_verified_at, CURRENT_TIMESTAMP) WHERE id = ? AND google_id = ? AND LOWER(email) = ?'
+    ).bind(user.id, googleId, googleEmail).run();
 
     // Update last login
     await c.env.DB.prepare(`

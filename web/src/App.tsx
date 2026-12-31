@@ -1,6 +1,7 @@
 import { Suspense } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { Loader2, BookOpen, ShieldX, Crown } from 'lucide-react';
+import { BindEmailPage } from './components/BindEmailPage';
 import { AIConfigProvider } from './contexts/AIConfigContext';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { GenerationProvider } from './contexts/GenerationContext';
@@ -113,6 +114,18 @@ function LoginRoute() {
 export default function App() {
   return (
     <AuthProvider>
+      <EmailBindingGate />
+    </AuthProvider>
+  );
+}
+
+function EmailBindingGate() {
+  const { user } = useAuth();
+  if (user?.needsEmailBinding) {
+    return <ThemeProvider><BindEmailPage /></ThemeProvider>;
+  }
+  return (
+    <>
       <AIConfigProvider>
         <GenerationProvider>
           <ServerEventsProvider>
@@ -148,6 +161,6 @@ export default function App() {
           </ServerEventsProvider>
         </GenerationProvider>
       </AIConfigProvider>
-    </AuthProvider>
+    </>
   );
 }

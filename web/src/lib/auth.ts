@@ -8,6 +8,7 @@ export interface User {
   email?: string;
   avatarUrl?: string;
   emailVerified?: boolean;
+  needsEmailBinding?: boolean;
   role?: string;
   creditBalance?: number;
   allowCustomProvider?: boolean;
@@ -17,6 +18,8 @@ export interface User {
 
 export interface AuthResponse {
   success: boolean;
+  needsEmailBinding?: boolean;
+  code?: string;
   user?: User;
   token?: string;
   error?: string;
@@ -84,6 +87,24 @@ export async function sendVerificationCode(email: string): Promise<SendCodeRespo
     body: JSON.stringify({ email }),
   });
 
+  return await response.json();
+}
+
+export async function sendBindEmailCode(email: string): Promise<SendCodeResponse> {
+  const response = await fetch(API_BASE + '/auth/bind-email/send-code', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+    body: JSON.stringify({ email }),
+  });
+  return await response.json();
+}
+
+export async function verifyBindEmail(email: string, code: string): Promise<AuthResponse> {
+  const response = await fetch(API_BASE + '/auth/bind-email/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+    body: JSON.stringify({ email, code }),
+  });
   return await response.json();
 }
 

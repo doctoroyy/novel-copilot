@@ -116,6 +116,16 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
   }, []);
 
+  useEffect(() => {
+    const handleRequired = () => {
+      setUser((current) => current && !current.needsEmailBinding
+        ? { ...current, needsEmailBinding: true, emailVerified: false }
+        : current);
+    };
+    window.addEventListener('novel-copilot:email-binding-required', handleRequired);
+    return () => window.removeEventListener('novel-copilot:email-binding-required', handleRequired);
+  }, []);
+
   const logout = useCallback(async () => {
     await apiLogout();
     setUser(null);
